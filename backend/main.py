@@ -228,7 +228,7 @@ def _migrate_quality_path_columns(db: Session) -> None:
             ("is_manual_date", "ALTER TABLE order_milestones ADD COLUMN is_manual_date BOOLEAN NOT NULL DEFAULT FALSE"),
             ("holder_role", "ALTER TABLE order_milestones ADD COLUMN holder_role VARCHAR(32) DEFAULT ''"),
             ("holder_name", "ALTER TABLE order_milestones ADD COLUMN holder_name VARCHAR(64) DEFAULT ''"),
-            ("submitted_at", "ALTER TABLE order_milestones ADD COLUMN submitted_at DATETIME"),
+            ("submitted_at", "ALTER TABLE order_milestones ADD COLUMN submitted_at TIMESTAMP"),
             ("reject_count", "ALTER TABLE order_milestones ADD COLUMN reject_count INTEGER NOT NULL DEFAULT 0"),
             ("revision_count", "ALTER TABLE order_milestones ADD COLUMN revision_count INTEGER NOT NULL DEFAULT 0"),
             ("last_reject_reason", "ALTER TABLE order_milestones ADD COLUMN last_reject_reason TEXT DEFAULT ''"),
