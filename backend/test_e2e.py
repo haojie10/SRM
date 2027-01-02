@@ -61,7 +61,12 @@ def run():
         assert len(r_qa["items"]) == 5
         assert all(it["unit_price"] is None and it["total_amount"] is None for it in r_qa["items"])
         assert client.patch(f"/api/orders/{ord_71_id}", json={"order_qty": 99999}, headers=h_71).status_code == 403
-        print("[PASS] 1. 10 节点标准结构 + 分司隔离 + 价格脱敏 + 字段级权限拦截")
+        # 管理层 KPI 固化测试：点特采筛选时，顶部 4 张 KPI 卡片数字必须与全部一致
+        r_all_full = client.get("/api/orders", headers=h_admin).json()
+        r_special_only = client.get("/api/orders?severity=special", headers=h_admin).json()
+        assert len(r_special_only["items"]) < len(r_all_full["items"])
+        assert r_special_only["kpis"] == r_all_full["kpis"]
+        print("[PASS] 1. 10 节点标准结构 + 分司隔离 + 价格脱敏 + 字段级权限拦截 + 顶部4张KPI固化")
 
         # 2. 采购合同建单 + ETD 首次填无需原因 & 二次修改必填原因
         parsed = {
@@ -123,6 +128,31 @@ def run():
         detail0 = client.get(f"/api/orders/{new_order_id}", headers=h_merch).json()
         assert detail0["factory_payment_type"] == "deposit_balance"
         assert detail0["factory_payment_credit_days"] == 30
+
+        # 品质端口建单即待办检查：产前样/第三方检测/大货样亮黄灯待品质推送(is_my_turn=True)，验货报告灰灯不形成待办
+        qa_new_view = client.get(f"/api/orders/{new_order_id}", headers=h_qa).json()
+        qa_ms_map = {m["stage_key"]: m for m in qa_new_view["milestones"]}
+        for k in ("pre_sample", "lab_test", "bulk_sample"):
+            assert qa_ms_map[k]["traffic_light"]["light"] in ("yellow", "red"), (k, qa_ms_map[k]["traffic_light"])
+            assert qa_ms_map[k]["is_my_turn"] is True
+        assert qa_ms_map["inspection"]["traffic_light"]["light"] == "gray"
+        assert qa_ms_map["inspection"]["is_my_turn"] is False
+        # 品质推送产前样给业务后，品质端待办立刻结束（变灰、is_my_turn=False）
+        assert client.patch(
+            f"/api/orders/{new_order_id}/milestones/pre_sample",
+            json={"action": "push", "planned_date": "2027-02-01"},
+            headers=h_qa,
+        ).status_code == 200
+        qa_after_push = {m["stage_key"]: m for m in client.get(f"/api/orders/{new_order_id}", headers=h_qa).json()["milestones"]}
+        assert qa_after_push["pre_sample"]["traffic_light"]["light"] == "gray"
+        assert qa_after_push["pre_sample"]["is_my_turn"] is False
+
+        # 独立保存产前样路径，不受其他品质路径为空影响
+        assert client.patch(
+            f"/api/orders/{new_order_id}",
+            json={"pre_sample_path": r"\\fileserver\share\QA_Samples\PO2027F006-1_draft.pdf"},
+            headers=h_qa,
+        ).status_code == 200
 
         # 首次补填 ETD 无需原因，且自动闭环 etd_missing
         etd_alert = next(a for a in detail0["open_alerts"] if a["alert_type"] == "etd_missing")
@@ -210,14 +240,18 @@ def run():
         aw_done_ms = next(m for m in r_aw_done.json()["milestones"] if m["stage_key"] == "artwork")
         assert aw_done_ms["status"] == "done" and aw_done_ms["actual_date"] == date.today().isoformat()
 
-        # 已发厂后业务更新新版工艺单 -> 重新亮灯给跟单
+        # 已发厂后业务一键点击「更新新版工艺单·重发工厂」（不填原因也可直接触发）-> 跟单立刻形成待办 + 新版警示
         r_aw_rev = client.patch(
             f"/api/orders/{new_order_id}/milestones/artwork",
-            json={"action": "revise_artwork", "artwork_path": aw_v2 + "_rev3", "reason": "客户临时换彩盒Logo"},
+            json={"action": "revise_artwork", "artwork_path": aw_v2 + "_rev3"},
             headers=h_80,
         )
-        assert r_aw_rev.status_code == 200
-        assert next(m for m in r_aw_rev.json()["milestones"] if m["stage_key"] == "artwork")["status"] == "in_review"
+        assert r_aw_rev.status_code == 200, r_aw_rev.text
+        merch_after_rev = client.get(f"/api/orders/{new_order_id}", headers=h_merch).json()
+        aw_merch_rev = next(m for m in merch_after_rev["milestones"] if m["stage_key"] == "artwork")
+        assert aw_merch_rev["status"] == "in_review" and aw_merch_rev["is_my_turn"] is True
+        assert aw_merch_rev["traffic_light"]["light"] == "yellow" and "新版" in aw_merch_rev["traffic_light"]["label"]
+        assert any(a["alert_type"] == "artwork_send_pending" and "新版工艺单" in a["title"] for a in merch_after_rev["open_alerts"])
         assert client.patch(f"/api/orders/{new_order_id}/milestones/artwork", json={"action": "approve"}, headers=h_merch).status_code == 200
 
         # 验证节点专属留痕（双处留痕）
@@ -242,16 +276,10 @@ def run():
         print("[PASS] 4. 财务合同回签双向接力（跟单移交 -> 财务退回补件 -> 跟单重交 -> 财务闭环）通过")
 
         # 5. 品质协作三节点（品质推送给业务/跟单 -> 配合方交样 -> 品质闭环）+ 验货（跟单排验货 -> 品质不合格退跟单整改 -> 跟单重排 -> 品质合格闭环）
-        # 5.1 产前样：品质改计划日并推送给业务 -> 业务点已交样 -> 品质填路径闭环
-        assert client.patch(
-            f"/api/orders/{new_order_id}/milestones/pre_sample",
-            json={"action": "push", "planned_date": "2027-02-01"},
-            headers=h_qa,
-        ).status_code == 200
+        # 5.1 产前样（前面已推送给业务）-> 业务点已交样 -> 品质填路径闭环
         ps_sales = next(m for m in client.get(f"/api/orders/{new_order_id}", headers=h_80).json()["milestones"] if m["stage_key"] == "pre_sample")
         assert ps_sales["is_my_turn"] is True and ps_sales["status"] == "waiting_partner"
         assert client.patch(f"/api/orders/{new_order_id}/milestones/pre_sample", json={"action": "submit"}, headers=h_80).status_code == 200
-        assert client.patch(f"/api/orders/{new_order_id}/milestones/pre_sample", json={"action": "approve"}, headers=h_qa).status_code == 400
         assert client.patch(
             f"/api/orders/{new_order_id}/milestones/pre_sample",
             json={"action": "approve", "pre_sample_path": r"\\fileserver\share\QA_Samples\PO2027F006-1.pdf"},
@@ -323,7 +351,17 @@ def run():
         assert d_lo["factory_payment_due_date"] == "2027-03-22"
         assert d_lo["factory_payment_planned_date"] == "2027-04-15"
 
-        # 6.3 未付不可归档付款(400) -> 标记已付款(自动记今日) -> 归档付款成功，切至已付归档区
+        # 6.3 开票金额（扣款后实开）+ 供方付款异常红点计数 + 未付不可归档付款(400) -> 已付 -> 归档成功
+        r_fp_inv = client.patch(
+            f"/api/orders/{new_order_id}",
+            json={"factory_invoice_amount": 56800.0},
+            headers=h_merch,
+        )
+        assert r_fp_inv.status_code == 200 and r_fp_inv.json()["factory_invoice_amount"] == 56800.0
+        fp_ledger_check = client.get("/api/factory-payments?payment_archived=active", headers=h_merch).json()
+        assert "anomaly_count" in fp_ledger_check["summary"]
+        assert next(x for x in fp_ledger_check["items"] if x["id"] == new_order_id)["factory_invoice_amount"] == 56800.0
+
         assert client.patch(f"/api/orders/{new_order_id}", json={"factory_payment_archived": True}, headers=h_merch).status_code == 400
         r_fp_paid = client.patch(
             f"/api/orders/{new_order_id}",
@@ -337,10 +375,9 @@ def run():
         archived_fp = client.get("/api/factory-payments?payment_archived=archived", headers=h_merch).json()["items"]
         assert not any(x["id"] == new_order_id for x in active_fp)
         assert any(x["id"] == new_order_id for x in archived_fp)
-        print("[PASS] 6. 供方付款规则（月结上半月月底付 / 下半月下月15日付 + 严格今日付款日 + 付完独立归档）通过")
+        print("[PASS] 6. 供方付款规则（月结公式 + 开票金额 + 异常红点计数 + 付完独立归档）通过")
 
-        # 7. 大货提前上线自动触发「带病下行/特采」+ 财务出运交单闭环后可归档订单
-        # 71司订单产前样未闭环，跟单直接点大货上线 -> 自动挂特采红灯
+        # 7. 大货提前上线自动触发「带病下行/特采」+ 必须填完「进仓付款」才允许归档订单
         r_early_prod = client.patch(
             f"/api/orders/{ord_71_id}/milestones/production_start",
             json={"action": "approve"},
@@ -349,17 +386,23 @@ def run():
         assert r_early_prod.status_code == 200 and r_early_prod.json()["is_special_concession"] is True
         assert any(a["alert_type"] == "qa_special" for a in r_early_prod.json()["open_alerts"])
 
-        # PO2027B002-1 已处于 shipping_docs in_review -> 财务确认收单关闭后允许归档订单
+        # PO2027B002-1 财务出运交单闭环后，因未填「进仓付款」，依然禁止归档(400) -> 填完进仓付款后允许归档！
         ship_order = next(it for it in r_all["items"] if it["po_contract_no"] == "PO2027B002-1")
-        assert ship_order["can_archive"] is False
         r_ship_done = client.patch(
             f"/api/orders/{ship_order['id']}/milestones/shipping_docs",
             json={"action": "approve", "note": "财务确认收单"},
             headers=h_fin,
         )
-        assert r_ship_done.status_code == 200 and r_ship_done.json()["can_archive"] is True
+        assert r_ship_done.status_code == 200 and r_ship_done.json()["can_archive"] is False
+        assert client.post(f"/api/orders/{ship_order['id']}/archive", headers=h_merch).status_code == 400
+        r_ship_pay = client.patch(
+            f"/api/orders/{ship_order['id']}",
+            json={"factory_payment_status": "planned", "factory_payment_planned_date": "2027-01-15", "factory_invoice_amount": 5100.0},
+            headers=h_merch,
+        )
+        assert r_ship_pay.status_code == 200 and r_ship_pay.json()["can_archive"] is True
         assert client.post(f"/api/orders/{ship_order['id']}/archive", headers=h_merch).status_code == 200
-        print("[PASS] 7. 大货未过产前样/检测提前上线自动标特采 + 财务出运交单闭环后订单归档通过")
+        print("[PASS] 7. 大货提前上线自动标特采 + 必须填完「进仓付款」方可归档订单校验通过")
 
         # 8. 改单重导预录 + MCP + 周会/日报 + 全角色权限回归
         modified_items = [dict(parsed["items"][0], order_qty=12000, cartons=250)]

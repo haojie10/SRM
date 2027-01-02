@@ -207,6 +207,8 @@ def _migrate_quality_path_columns(db: Session) -> None:
         alter_stmts.append("ALTER TABLE order_items ADD COLUMN factory_deposit_date DATE")
     if "factory_deposit_amount" not in cols:
         alter_stmts.append("ALTER TABLE order_items ADD COLUMN factory_deposit_amount FLOAT")
+    if "factory_invoice_amount" not in cols:
+        alter_stmts.append("ALTER TABLE order_items ADD COLUMN factory_invoice_amount FLOAT")
     if "factory_payment_status" not in cols:
         alter_stmts.append("ALTER TABLE order_items ADD COLUMN factory_payment_status VARCHAR(24) DEFAULT 'unscheduled'")
     if "factory_payment_planned_date" not in cols:
@@ -499,7 +501,7 @@ def _get_milestone_available_actions(ms: OrderMilestone, order: OrderItem, user:
                 "action": "revise_artwork",
                 "label": "更新新版工艺单·重发工厂",
                 "style": "warning",
-                "requires_reason": True,
+                "requires_reason": False,
                 "requires_path": "artwork_path",
             })
         if _role_can_act(user, closer):
@@ -803,11 +805,13 @@ def _serialize_order(order: OrderItem, user: User, db: Session, include_logs: bo
     role_active_ms = [m for m in visible_milestones if m.status != "na"]
     role_done_ms = [m for m in role_active_ms if m.status == "done"]
     progress_pct = int(round((len(role_done_ms) / len(role_active_ms)) * 100)) if role_active_ms else 0
-    # 仅当主流程启用节点全部完成（含财务确认出运交单）、无未关闭警示、无待确认预录行时才视为全部闭环，允许归档
+    # 仅当主流程启用节点全部完成（含财务确认出运交单）、已填写进仓付款、无未关闭警示、无待确认预录行时才视为全部闭环，允许归档
+    payment_filled = (order.factory_payment_status or "unscheduled") in ("planned", "paid")
     can_archive = (
         not order.is_archived
         and len(total_ms) > 0
         and len(done_ms) == len(total_ms)
+        and payment_filled
         and len(all_open_alerts) == 0
         and len(all_pending_stagings) == 0
     )
@@ -895,6 +899,7 @@ def _serialize_order(order: OrderItem, user: User, db: Session, include_logs: bo
         "factory_deposit_paid": False if is_qa else bool(order.factory_deposit_paid),
         "factory_deposit_date": None if is_qa else (order.factory_deposit_date.isoformat() if order.factory_deposit_date else None),
         "factory_deposit_amount": None if (is_qa or not show_total) else order.factory_deposit_amount,
+        "factory_invoice_amount": None if (is_qa or not show_total) else order.factory_invoice_amount,
         "factory_payment_status": "unscheduled" if is_qa else (order.factory_payment_status or "unscheduled"),
         "factory_payment_planned_date": (
             None
@@ -947,7 +952,9 @@ def _serialize_order(order: OrderItem, user: User, db: Session, include_logs: bo
             "定金已付",
             "定金实付日",
             "定金金额",
+            "开票金额",
             "发票状态",
+            "进仓付款状态",
             "工厂付款状态",
             "计划付款日期",
             "实际付款日期",
@@ -1106,29 +1113,31 @@ def list_orders(
     # 按基准交期升序排列（周会要求：急单置顶）
     orders.sort(key=lambda o: (get_base_delivery_date(o) or date(2099, 12, 31), o.id))
 
-    items = [_serialize_order(o, user, db) for o in orders]
-    if severity == "red":
-        items = [it for it in items if it["red_count"] > 0]
-    elif severity == "yellow":
-        items = [it for it in items if it["yellow_count"] > 0]
-    elif severity == "staging":
-        items = [it for it in items if len(it["pending_stagings"]) > 0]
-    elif severity == "special":
-        items = [it for it in items if it["is_special_concession"]]
+    all_items = [_serialize_order(o, user, db) for o in orders]
 
-    # 汇总当前可见视图 KPI
+    # 顶部 4 张 KPI 卡按当前可见范围（分司/搜索）固化汇总，不随点击红灯/特采/预录筛选卡片而变动
     kpis = {
-        "total_active": len(items),
-        "red_orders": sum(1 for it in items if it["red_count"] > 0),
-        "open_red_alerts": sum(it["red_count"] for it in items),
-        "special_concession": sum(1 for it in items if it["is_special_concession"]),
-        "pending_stagings": sum(len(it["pending_stagings"]) for it in items),
+        "total_active": len(all_items),
+        "red_orders": sum(1 for it in all_items if it["red_count"] > 0),
+        "open_red_alerts": sum(it["red_count"] for it in all_items),
+        "special_concession": sum(1 for it in all_items if it["is_special_concession"]),
+        "pending_stagings": sum(len(it["pending_stagings"]) for it in all_items),
         "unsigned_contracts": sum(
             1
-            for it in items
+            for it in all_items
             if any(a["alert_type"] == "contract_unsigned" for a in it["open_alerts"])
         ),
     }
+
+    items = all_items
+    if severity == "red":
+        items = [it for it in all_items if it["red_count"] > 0]
+    elif severity == "yellow":
+        items = [it for it in all_items if it["yellow_count"] > 0]
+    elif severity == "staging":
+        items = [it for it in all_items if len(it["pending_stagings"]) > 0]
+    elif severity == "special":
+        items = [it for it in all_items if it["is_special_concession"]]
 
     return {"kpis": kpis, "items": items}
 
@@ -1234,6 +1243,7 @@ def update_order(order_id: int, patch: dict[str, Any], user: User = Depends(get_
         "factory_deposit_paid",
         "factory_deposit_date",
         "factory_deposit_amount",
+        "factory_invoice_amount",
         "factory_payment_status",
         "factory_payment_planned_date",
         "factory_payment_date",
@@ -1328,7 +1338,7 @@ def update_order(order_id: int, patch: dict[str, Any], user: User = Depends(get_
     INT_FIELDS = {"order_qty", "pcs_per_ctn", "shipping_sample_qty", "factory_payment_credit_days"}
     FLOAT_FIELDS = {
         "cartons", "unit_gw", "total_gw", "unit_cbm", "total_cbm",
-        "unit_price", "total_amount", "factory_deposit_amount",
+        "unit_price", "total_amount", "factory_deposit_amount", "factory_invoice_amount",
     }
 
     delivery_changed = False
@@ -1677,7 +1687,7 @@ def update_milestone(
             order.inspection_status = "pending"
         action_title = f"{available_map[action]['label']}·{ms.stage_name}"
         changes.append(
-            f"{user.full_name} 点击「{available_map[action]['label']}」（系统时间 {today_dt.isoformat()}），球转交{ROLE_SHORT_LABELS.get(ms.holder_role, '')}（{ms.holder_name}）"
+            f"{user.full_name} 点击「{available_map[action]['label']}」（系统时间 {today_dt.isoformat()}），转交{ROLE_SHORT_LABELS.get(ms.holder_role, '')}（{ms.holder_name}）"
         )
 
     elif action == "approve":
@@ -1724,14 +1734,16 @@ def update_milestone(
         )
 
     elif action == "revise_artwork":
+        rev_reason = effective_reason or "业务更新新版工艺单，请跟单重新发送工厂"
         ms.status = "in_review"
         ms.actual_date = None
         ms.submitted_at = now_utc
         ms.revision_count = int(ms.revision_count or 0) + 1
         ms.last_reject_reason = ""
+        ms.note = rev_reason
         sync_milestone_holder(db, order, ms)
         action_title = f"更新新版工艺单·重发工厂"
-        changes.append(f"业务更新工艺单路径（第 {ms.revision_count} 次修订），球重新转交跟单重发工厂，原因：{effective_reason}")
+        changes.append(f"业务更新工艺单（第 {ms.revision_count} 次修订），重新转交跟单重发工厂，说明：{rev_reason}")
 
     elif action == "mark_na":
         ms.status = "na"
@@ -1884,6 +1896,12 @@ def archive_order(
     unfinished = [m.stage_name for m in active_ms if m.status != "done"]
     open_alerts = [a for a in order.alerts if a.status == "open"]
     pending_stagings = [s for s in order.stagings if s.status == "pending"]
+    payment_filled = (order.factory_payment_status or "unscheduled") in ("planned", "paid")
+    if not payment_filled:
+        raise HTTPException(
+            status_code=400,
+            detail="请先填写「进仓付款」（排定付款日或标记已付款）后再归档订单",
+        )
     if unfinished or open_alerts or pending_stagings:
         raise HTTPException(
             status_code=400,
@@ -2978,6 +2996,7 @@ def list_factory_payments(
     cod_count = 0
     monthly_count = 0
     deposit_balance_count = 0
+    anomaly_count = 0
     paid_amount = 0.0
     unpaid_amount = 0.0
     overdue_amount = 0.0
@@ -2990,7 +3009,10 @@ def list_factory_payments(
         light = compute_factory_payment_light(o, today)
         is_overdue = fp_status == "planned" and light["light"] == "red"
         is_due_soon = fp_status == "planned" and light["light"] == "yellow"
-        amt = float(o.total_amount) if o.total_amount is not None else 0.0
+        is_anomaly = (not fp_archived) and (light["light"] in ("red", "yellow"))
+        amt = float(o.factory_invoice_amount) if o.factory_invoice_amount is not None else (
+            float(o.total_amount) if o.total_amount is not None else 0.0
+        )
 
         if o.is_archived:
             archived_count += 1
@@ -2998,6 +3020,8 @@ def list_factory_payments(
             active_count += 1
         if fp_archived:
             payment_archived_count += 1
+        if is_anomaly:
+            anomaly_count += 1
 
         # 未归档付款范围下统计核心 KPI（当切到 archived 或 all 时也保持清晰统计）
         if payment_archived == "active" and fp_archived:
@@ -3082,6 +3106,7 @@ def list_factory_payments(
                     o.factory_deposit_date.isoformat() if o.factory_deposit_date else None
                 ),
                 "factory_deposit_amount": o.factory_deposit_amount if show_total else None,
+                "factory_invoice_amount": o.factory_invoice_amount if show_total else None,
                 "factory_payment_status": fp_status,
                 "factory_payment_planned_date": (
                     o.factory_payment_planned_date.isoformat() if o.factory_payment_planned_date else None
@@ -3128,6 +3153,7 @@ def list_factory_payments(
             "cod_count": cod_count,
             "monthly_count": monthly_count,
             "deposit_balance_count": deposit_balance_count,
+            "anomaly_count": anomaly_count,
             "price_visible": show_total,
             "paid_amount": round(paid_amount, 2) if show_total else None,
             "unpaid_amount": round(unpaid_amount, 2) if show_total else None,

@@ -136,17 +136,19 @@ export const BoardView: React.FC<Props> = ({
   const [msPlanned, setMsPlanned] = useState('')
   const [msNote, setMsNote] = useState('')
   const [msReason, setMsReason] = useState('')
+  const [msError, setMsError] = useState('')
   const [msReportPath, setMsReportPath] = useState('')
   const [msLogs, setMsLogs] = useState<AuditLogItem[]>([])
   const [loadingMsLogs, setLoadingMsLogs] = useState(false)
   const [savingMs, setSavingMs] = useState(false)
 
-  // 工厂付款快速排期弹窗态
+  // 进仓付款快速排期弹窗态
   const [editingPaymentOrder, setEditingPaymentOrder] = useState<OrderItem | null>(null)
   const [fpType, setFpType] = useState<'cod' | 'monthly' | 'deposit_balance'>('cod')
   const [fpCreditDays, setFpCreditDays] = useState('30')
   const [fpWhDate, setFpWhDate] = useState('')
   const [fpDepositPaid, setFpDepositPaid] = useState(false)
+  const [fpInvoiceAmt, setFpInvoiceAmt] = useState('')
   const [fpStatus, setFpStatus] = useState<'unscheduled' | 'planned' | 'paid'>('unscheduled')
   const [fpPlanned, setFpPlanned] = useState('')
   const [fpNote, setFpNote] = useState('')
@@ -173,7 +175,7 @@ export const BoardView: React.FC<Props> = ({
   const showFactoryPaymentCol = !isQa
   const showFinancePriceCol = isFinance
 
-  // 「只看我的待办」模式下，只展示球在自己手上的订单行
+  // 「只看我的待办」模式下，只展示当前责任人是自己的订单行
   const displayOrders =
     focusMode === 'my_todo' && !archivedView
       ? orders.filter((o) => (o.my_todo_count || 0) > 0)
@@ -197,19 +199,25 @@ export const BoardView: React.FC<Props> = ({
     setMsPlanned(ms.planned_date || '')
     setMsNote(ms.note || '')
     setMsReason('')
+    setMsError('')
     const pathMeta = STAGE_PATH_META[ms.stage_key]
     setMsReportPath(pathMeta ? order[pathMeta.field] || '' : '')
   }
 
   const executeMilestoneAction = async (act: MilestoneAction) => {
     if (!editingCell) return
+    setMsError('')
     const pathMeta = STAGE_PATH_META[editingCell.ms.stage_key]
     if (act.requires_path && !msReportPath.trim()) {
-      onToast(`执行「${act.label}」前，必须先填写${pathMeta?.label || '对应路径'}`)
+      const msg = `执行「${act.label}」前，必须先填写${pathMeta?.label || '对应路径'}`
+      setMsError(msg)
+      onToast(msg)
       return
     }
     if (act.requires_reason && !msReason.trim()) {
-      onToast(`执行「${act.label}」必须填写明确原因`)
+      const msg = `执行「${act.label}」必须填写明确原因`
+      setMsError(msg)
+      onToast(msg)
       return
     }
     setSavingMs(true)
@@ -232,7 +240,9 @@ export const BoardView: React.FC<Props> = ({
       setEditingCell(null)
       onRefresh()
     } catch (e: any) {
-      onToast(e.message || '操作失败')
+      const msg = e.message || '操作失败'
+      setMsError(msg)
+      onToast(msg)
     } finally {
       setSavingMs(false)
     }
@@ -294,6 +304,7 @@ export const BoardView: React.FC<Props> = ({
     setFpCreditDays(String(order.factory_payment_credit_days || 30))
     setFpWhDate(order.warehouse_in_date || '')
     setFpDepositPaid(Boolean(order.factory_deposit_paid))
+    setFpInvoiceAmt(order.factory_invoice_amount != null ? String(order.factory_invoice_amount) : '')
     setFpStatus(order.factory_payment_status || 'unscheduled')
     setFpPlanned(order.factory_payment_planned_date || '')
     setFpNote(order.factory_payment_note || '')
@@ -313,6 +324,7 @@ export const BoardView: React.FC<Props> = ({
         factory_payment_credit_days: fpType === 'cod' ? null : Number(fpCreditDays) || 30,
         warehouse_in_date: fpWhDate || null,
         factory_deposit_paid: fpType === 'deposit_balance' ? fpDepositPaid : false,
+        factory_invoice_amount: fpInvoiceAmt.trim() === '' ? null : Number(fpInvoiceAmt),
         factory_payment_status: targetStatus,
         factory_payment_planned_date: targetStatus === 'unscheduled' ? null : fpPlanned || null,
         factory_payment_note: fpNote.trim(),
@@ -325,13 +337,13 @@ export const BoardView: React.FC<Props> = ({
         opts?.archiveAfter
           ? '付款已归档（可在供方付款台账「已付归档」查看）'
           : targetStatus === 'paid'
-          ? '已确认工厂付款完成（系统自动记录今日付款日期）'
-          : '工厂付款排期已保存并写入留痕'
+          ? '已确认进仓付款完成（系统自动记录今日付款日期）'
+          : '进仓付款排期已保存并写入留痕'
       )
       setEditingPaymentOrder(null)
       onRefresh()
     } catch (e: any) {
-      onToast(e.message || '保存工厂付款记录失败')
+      onToast(e.message || '保存进仓付款记录失败')
     } finally {
       setSavingFp(false)
     }
@@ -396,7 +408,7 @@ export const BoardView: React.FC<Props> = ({
       return [
         {
           key: 'my_todo',
-          title: `当前球在我手上的待办订单（共 ${displayOrders.length} 笔，高亮格为需我处理的节点）`,
+          title: `当前待我处理的订单（共 ${displayOrders.length} 笔，高亮格为责任人是我的节点）`,
           color: '#EA5504',
           rows: displayOrders,
         },
@@ -591,7 +603,7 @@ export const BoardView: React.FC<Props> = ({
                           ))}
                           {showFactoryPaymentCol && (
                             <th className="py-2.5 px-1 text-center font-medium min-w-[100px]">
-                              工厂付款(跟单)
+                              进仓付款
                             </th>
                           )}
                           <th className="py-2.5 px-2.5 text-left font-medium min-w-[132px]">状态 / 责任人</th>
@@ -731,7 +743,7 @@ export const BoardView: React.FC<Props> = ({
                                       <button
                                         type="button"
                                         onClick={() => openMilestoneModal(o, ms)}
-                                        title={`${ms.stage_name} | 当前持球: ${ms.holder_name || '已闭环'} | 计划: ${ms.planned_date || '无'}${isManualLocked ? '（手调锁定）' : ''}${ms.reject_count ? ` | 退回${ms.reject_count}次` : ''}${stagePathValue ? ` | 路径: ${stagePathValue}` : ''}`}
+                                        title={`${ms.stage_name} | 责任人: ${ms.holder_name || '已闭环'} | 计划: ${ms.planned_date || '无'}${isManualLocked ? '（手调锁定）' : ''}${ms.reject_count ? ` | 退回${ms.reject_count}次` : ''}${stagePathValue ? ` | 路径: ${stagePathValue}` : ''}`}
                                         className={`relative w-full h-10 px-1.5 rounded-md text-[11px] font-medium flex flex-col items-center justify-center leading-tight transition ${getPillClass(
                                           ms.traffic_light.light
                                         )} ${dimInTodoMode ? 'opacity-30 hover:opacity-80' : ''} ${
@@ -777,7 +789,7 @@ export const BoardView: React.FC<Props> = ({
                                     <button
                                       type="button"
                                       onClick={() => openPaymentModal(o)}
-                                      title={`工厂付款 | 类型: ${o.factory_payment_type_label || '带款提货'} | 条款: ${o.payment_term || '未填'} | 计划日: ${o.factory_payment_planned_date || '待排'} | 实付日: ${o.factory_payment_date || '未付'}${o.schedule_rule_hint ? ` | ${o.schedule_rule_hint}` : ''}`}
+                                      title={`进仓付款 | 类型: ${o.factory_payment_type_label || '带款提货'} | 条款: ${o.payment_term || '未填'} | 计划日: ${o.factory_payment_planned_date || '待排'} | 实付日: ${o.factory_payment_date || '未付'}${o.schedule_rule_hint ? ` | ${o.schedule_rule_hint}` : ''}`}
                                       className={`w-full h-10 px-1.5 rounded-md text-[11px] font-medium flex flex-col items-center justify-center leading-tight transition ${getFactoryPaymentPillClass(
                                         o.factory_payment_light?.light || 'gray'
                                       )}`}
@@ -983,7 +995,7 @@ export const BoardView: React.FC<Props> = ({
                                 o.factory_payment_light?.light || 'gray'
                               )}`}
                             >
-                              工厂付款: {o.factory_payment_light?.label || '待排期'}
+                              进仓付款: {o.factory_payment_light?.label || '待排期'}
                             </button>
                           )}
                         </div>
@@ -1136,7 +1148,7 @@ export const BoardView: React.FC<Props> = ({
             >
               <div className="flex items-start justify-between">
                 <div>
-                  <h3 className="text-base font-bold text-slate-900">供应商付款排期（跟单台账）</h3>
+                  <h3 className="text-base font-bold text-slate-900">进仓付款排期（跟单台账 · 填完方可归档）</h3>
                   <p className="text-xs text-slate-500 mt-0.5">
                     {editingPaymentOrder.po_contract_no} · {editingPaymentOrder.supplier_name}
                   </p>
@@ -1271,10 +1283,27 @@ export const BoardView: React.FC<Props> = ({
                     />
                   </div>
                   <div>
-                    <label className="block text-slate-500 mb-1">实际付款日（点按钮自动记录）</label>
-                    <div className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 bg-slate-50 text-slate-600 font-mono">
-                      {editingPaymentOrder.factory_payment_date || '未付款（点击「确认已付款」记录今日）'}
-                    </div>
+                    <label className="block text-slate-500 mb-1">开票金额（扣款后实付金额）</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      disabled={!canEditFp}
+                      value={fpInvoiceAmt}
+                      onChange={(e) => setFpInvoiceAmt(e.target.value)}
+                      placeholder={
+                        editingPaymentOrder.total_amount != null
+                          ? `采购额 ${editingPaymentOrder.total_amount}`
+                          : '输入开票金额'
+                      }
+                      className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 disabled:bg-slate-50"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-slate-500 mb-1">实际付款日（点按钮自动记录）</label>
+                  <div className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 bg-slate-50 text-slate-600 font-mono">
+                    {editingPaymentOrder.factory_payment_date || '未付款（点击「确认已付款」记录今日）'}
                   </div>
                 </div>
 
@@ -1413,12 +1442,12 @@ export const BoardView: React.FC<Props> = ({
                 </button>
               </div>
 
-              {/* 当前持球人横幅 */}
+              {/* 当前责任人横幅 */}
               <div className="bg-[#F6F7FB] border border-[#E6E9EF] rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
                 <div className="flex items-center gap-2">
                   <UserCheck className="w-4 h-4 text-[#EA5504] shrink-0" />
                   <span>
-                    当前持球待办：
+                    当前责任人：
                     {ms.status === 'done' ? (
                       <strong className="text-[#00C875]">已闭环完成（{ms.actual_date || '—'}）</strong>
                     ) : ms.status === 'na' ? (
@@ -1433,7 +1462,7 @@ export const BoardView: React.FC<Props> = ({
                 </div>
                 {ms.is_my_turn && (
                   <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#EA5504] text-white font-semibold shrink-0">
-                    球在你手上
+                    待我处理
                   </span>
                 )}
               </div>
@@ -1518,18 +1547,31 @@ export const BoardView: React.FC<Props> = ({
                 )}
 
                 {/* 退回 / 修订原因框（有退回/重开/改版按钮时显示） */}
-                {needsReasonForAny && (
+                {(needsReasonForAny || ms.available_actions.some((a) => a.action === 'revise_artwork')) && (
                   <div>
                     <label className="block text-slate-600 font-medium mb-1">
-                      退回 / 修订 / 异常原因<span className="text-slate-400 font-normal ml-1">（点退回/重开/改版时必填）</span>
+                      退回 / 修订 / 更新说明
+                      <span className="text-slate-400 font-normal ml-1">
+                        {needsReasonForAny ? '（退回/重开/异常时必填）' : '（选填，不填自动提示跟单重发新版工艺单）'}
+                      </span>
                     </label>
                     <input
                       type="text"
                       value={msReason}
-                      onChange={(e) => setMsReason(e.target.value)}
-                      placeholder="例如：缺外箱条码/合同漏盖骑缝章/产前样尺寸超差..."
+                      onChange={(e) => {
+                        setMsReason(e.target.value)
+                        if (msError) setMsError('')
+                      }}
+                      placeholder="例如：客户换彩盒Logo / 缺外箱条码 / 合同漏盖骑缝章..."
                       className="w-full border border-[#E6E9EF] focus:border-[#EA5504] rounded-lg px-2.5 py-1.5 text-xs focus:outline-none"
                     />
+                  </div>
+                )}
+
+                {msError && (
+                  <div className="text-xs bg-red-50 border border-red-200 text-[#E2445C] rounded-lg px-3 py-2 font-medium flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{msError}</span>
                   </div>
                 )}
 
@@ -1567,7 +1609,7 @@ export const BoardView: React.FC<Props> = ({
 
                 {ms.available_actions.length === 0 && !ms.can_edit_planned_date && (
                   <div className="text-xs bg-slate-50 border border-[#E6E9EF] text-slate-500 rounded-lg px-3 py-2">
-                    当前球不在你手上（当前持球：{ms.holder_name || '已闭环'}），当前仅可查看流转留痕。
+                    当前责任人为「{ms.holder_name || '已闭环'}」，你当前仅可查看流转留痕。
                   </div>
                 )}
               </div>

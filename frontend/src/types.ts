@@ -196,6 +196,7 @@ export interface OrderItem {
   factory_deposit_paid: boolean
   factory_deposit_date: string | null
   factory_deposit_amount: number | null
+  factory_invoice_amount: number | null
   factory_payment_status: 'unscheduled' | 'planned' | 'paid'
   factory_payment_planned_date: string | null
   factory_payment_date: string | null
@@ -267,6 +268,7 @@ export interface FactoryPaymentSummary {
   cod_count: number
   monthly_count: number
   deposit_balance_count: number
+  anomaly_count?: number
   price_visible: boolean
   paid_amount: number | null
   unpaid_amount: number | null
@@ -304,6 +306,7 @@ export interface FactoryPaymentLedgerItem {
   factory_deposit_paid: boolean
   factory_deposit_date: string | null
   factory_deposit_amount: number | null
+  factory_invoice_amount: number | null
   factory_payment_status: 'unscheduled' | 'planned' | 'paid'
   factory_payment_planned_date: string | null
   factory_payment_date: string | null

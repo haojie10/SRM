@@ -73,6 +73,7 @@ export default function App() {
   const [templates, setTemplates] = useState<CustomerTemplate[]>([])
   const [users, setUsers] = useState<UserInfo[]>([])
   const [roleAlertCount, setRoleAlertCount] = useState(0)
+  const [paymentAnomalyCount, setPaymentAnomalyCount] = useState(0)
 
   // 弹窗与抽屉
   const [showImport, setShowImport] = useState(false)
@@ -114,16 +115,36 @@ export default function App() {
     if (!archived) setKpis(res.kpis)
   }
 
+  const refreshSidebarBadges = async (targetUser: UserInfo | null = user) => {
+    if (!targetUser) return
+    const tasks: Promise<any>[] = [
+      api
+        .listAlerts({ status: 'open' })
+        .then((r) => setRoleAlertCount((r.items || []).length))
+        .catch(() => {}),
+    ]
+    if (targetUser.role !== 'qa') {
+      tasks.push(
+        api
+          .listFactoryPayments({ payment_archived: 'active' })
+          .then((r) => setPaymentAnomalyCount(r.summary?.anomaly_count || 0))
+          .catch(() => {})
+      )
+    } else {
+      setPaymentAnomalyCount(0)
+    }
+    await Promise.all(tasks)
+  }
+
   const loadMeta = async () => {
     if (!user) return
-    const [tRes, uRes, aRes] = await Promise.all([
+    const [tRes, uRes] = await Promise.all([
       api.listTemplates(),
       api.listUsers(),
-      api.listAlerts({ status: 'open' }),
     ])
     setTemplates(tRes.items || [])
     setUsers(uRes.items || [])
-    setRoleAlertCount((aRes.items || []).length)
+    await refreshSidebarBadges(user)
   }
 
   useEffect(() => {
@@ -137,10 +158,10 @@ export default function App() {
     if (!user) return
     if (nav === 'board') {
       loadOrders(false)
-      api.listAlerts({ status: 'open' }).then((r) => setRoleAlertCount((r.items || []).length)).catch(() => {})
     } else if (nav === 'archived') {
       loadOrders(true)
     }
+    refreshSidebarBadges(user)
   }, [user?.id, nav, searchQ, deptFilter, severityFilter])
 
   const handleLogout = () => {
@@ -167,7 +188,7 @@ export default function App() {
     { id: 'templates', label: '客户模板', icon: <SlidersHorizontal className="w-4 h-4" /> },
     { id: 'suppliers', label: '供方评级', icon: <Award className="w-4 h-4" /> },
     { id: 'archived', label: '归档订单', icon: <Archive className="w-4 h-4" /> },
-    { id: 'payments', label: '供方付款', icon: <Wallet className="w-4 h-4" /> },
+    { id: 'payments', label: '供方付款', icon: <Wallet className="w-4 h-4" />, badge: paymentAnomalyCount },
     { id: 'mcp', label: accountNavLabel, icon: <KeyRound className="w-4 h-4" /> },
   ]
 
@@ -424,7 +445,10 @@ export default function App() {
               focusMode={nav === 'board' ? focusMode : 'global'}
               archivedView={nav === 'archived'}
               onSelectOrder={(id) => setSelectedOrderId(id)}
-              onRefresh={() => loadOrders(nav === 'archived')}
+              onRefresh={() => {
+                loadOrders(nav === 'archived')
+                refreshSidebarBadges()
+              }}
               onToast={notify}
               onQuickFilter={(sev) => setSeverityFilter(sev)}
               activeSeverity={severityFilter}
@@ -432,7 +456,12 @@ export default function App() {
           )}
 
           {nav === 'alerts' && (
-            <AlertsCenterView user={user} onSelectOrder={(id) => setSelectedOrderId(id)} onToast={notify} />
+            <AlertsCenterView
+              user={user}
+              onSelectOrder={(id) => setSelectedOrderId(id)}
+              onToast={notify}
+              onChanged={() => refreshSidebarBadges()}
+            />
           )}
 
           {nav === 'weekly' && <WeeklyRiskView user={user} onSelectOrder={(id) => setSelectedOrderId(id)} />}
@@ -453,6 +482,7 @@ export default function App() {
               refreshTick={paymentRefreshTick}
               onSelectOrder={(id) => setSelectedOrderId(id)}
               onToast={notify}
+              onChanged={() => refreshSidebarBadges()}
             />
           )}
 
@@ -465,23 +495,28 @@ export default function App() {
       {/* ========== 手机端底部固定快捷栏 ========== */}
       <nav className="md:hidden fixed bottom-0 inset-x-0 bg-white border-t border-[#E6E9EF] flex justify-around py-2 z-30">
         {[
-          { id: 'board' as NavTab, label: '看板', icon: <LayoutGrid className="w-4 h-4" /> },
-          { id: 'alerts' as NavTab, label: '预警', icon: <Bell className="w-4 h-4" /> },
-          { id: 'weekly' as NavTab, label: '周会', icon: <FileWarning className="w-4 h-4" /> },
-          { id: 'shipments' as NavTab, label: '拼柜', icon: <Truck className="w-4 h-4" /> },
-          { id: 'payments' as NavTab, label: '付款', icon: <Wallet className="w-4 h-4" /> },
-          { id: 'mcp' as NavTab, label: '账号', icon: <KeyRound className="w-4 h-4" /> },
+          { id: 'board' as NavTab, label: '看板', icon: <LayoutGrid className="w-4 h-4" />, badge: 0 },
+          { id: 'alerts' as NavTab, label: '预警', icon: <Bell className="w-4 h-4" />, badge: roleAlertCount },
+          { id: 'weekly' as NavTab, label: '周会', icon: <FileWarning className="w-4 h-4" />, badge: 0 },
+          { id: 'shipments' as NavTab, label: '拼柜', icon: <Truck className="w-4 h-4" />, badge: 0 },
+          { id: 'payments' as NavTab, label: '付款', icon: <Wallet className="w-4 h-4" />, badge: paymentAnomalyCount },
+          { id: 'mcp' as NavTab, label: '账号', icon: <KeyRound className="w-4 h-4" />, badge: 0 },
         ]
           .filter((item) => !hiddenTabs.has(item.id))
           .map((item) => (
             <button
               key={item.id}
               onClick={() => setNav(item.id)}
-              className={`flex flex-col items-center gap-0.5 text-[10px] ${
+              className={`relative flex flex-col items-center gap-0.5 text-[10px] ${
                 nav === item.id ? 'text-[#EA5504] font-semibold' : 'text-slate-500'
               }`}
             >
-              {item.icon}
+              <span className="relative">
+                {item.icon}
+                {item.badge > 0 && (
+                  <span className="w-2 h-2 rounded-full bg-[#E2445C] absolute -top-0.5 -right-1" />
+                )}
+              </span>
               {item.label}
             </button>
           ))}
@@ -497,6 +532,7 @@ export default function App() {
             notify(msg)
             setNav('board')
             loadOrders(false)
+            refreshSidebarBadges()
           }}
         />
       )}
@@ -511,6 +547,7 @@ export default function App() {
           onChanged={() => {
             if (nav === 'board' || nav === 'archived') loadOrders(nav === 'archived')
             if (nav === 'payments') setPaymentRefreshTick((t) => t + 1)
+            refreshSidebarBadges()
           }}
         />
       )}

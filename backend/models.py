@@ -144,6 +144,7 @@ class OrderItem(Base):
     factory_deposit_paid = Column(Boolean, default=False, nullable=False)  # 定金是否已付
     factory_deposit_date = Column(Date, nullable=True)  # 定金实付日
     factory_deposit_amount = Column(Float, nullable=True)  # 定金金额（可选）
+    factory_invoice_amount = Column(Float, nullable=True)  # 开票金额（跟单按实际扣款/结算金额填写）
     factory_payment_status = Column(String(24), default="unscheduled", index=True)  # unscheduled / planned / paid
     factory_payment_planned_date = Column(Date, nullable=True, index=True)
     factory_payment_date = Column(Date, nullable=True)
@@ -193,8 +194,8 @@ class OrderMilestone(Base):
     sort_order = Column(Integer, default=0)
     owner_role = Column(String(32), default="merchandiser")  # 节点最终收口/主责岗位
     owner_name = Column(String(64), default="")
-    holder_role = Column(String(32), default="")  # 当前持球待办岗位（sales/merchandiser/qa/finance，闭环为空）
-    holder_name = Column(String(64), default="")  # 当前持球待办人姓名
+    holder_role = Column(String(32), default="")  # 当前责任人岗位（sales/merchandiser/qa/finance，闭环为空）
+    holder_name = Column(String(64), default="")  # 当前责任人姓名
     planned_date = Column(Date, nullable=True)
     is_manual_date = Column(Boolean, default=False, nullable=False)  # True 表示人工已手调锁定，改 ETD 不自动覆盖
     actual_date = Column(Date, nullable=True)  # 严格由点击确认按钮时的系统日期写入

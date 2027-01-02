@@ -58,7 +58,7 @@ ROLE_EDITABLE_FIELDS = {
         "shipment_no", "remarks", "is_archived",
         "factory_payment_type", "factory_payment_credit_days", "warehouse_in_date",
         "factory_payment_due_date", "factory_deposit_paid", "factory_deposit_date",
-        "factory_deposit_amount", "factory_payment_status", "factory_payment_planned_date",
+        "factory_deposit_amount", "factory_invoice_amount", "factory_payment_status", "factory_payment_planned_date",
         "factory_payment_date", "factory_payment_note", "factory_payment_archived",
     },
     "merchandiser": {
@@ -69,7 +69,7 @@ ROLE_EDITABLE_FIELDS = {
         "payment_term", "port_of_loading", "shipment_no", "remarks", "is_archived",
         "factory_payment_type", "factory_payment_credit_days", "warehouse_in_date",
         "factory_payment_due_date", "factory_deposit_paid", "factory_deposit_date",
-        "factory_deposit_amount", "factory_payment_status", "factory_payment_planned_date",
+        "factory_deposit_amount", "factory_invoice_amount", "factory_payment_status", "factory_payment_planned_date",
         "factory_payment_date", "factory_payment_note", "factory_payment_archived",
     },
     "qa": {

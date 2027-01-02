@@ -73,16 +73,18 @@ export const OrderDetailDrawer: React.FC<Props> = ({
   const [preSamplePathInput, setPreSamplePathInput] = useState('')
   const [labTestPathInput, setLabTestPathInput] = useState('')
   const [reportPathInput, setReportPathInput] = useState('')
-  const [inspectionStatus, setInspectionStatus] = useState<'pending' | 'passed' | 'failed'>('pending')
   const [qcNotes, setQcNotes] = useState('')
   const [specialFlag, setSpecialFlag] = useState(false)
   const [fpType, setFpType] = useState<'cod' | 'monthly' | 'deposit_balance'>('cod')
   const [fpCreditDays, setFpCreditDays] = useState('30')
   const [fpWhDate, setFpWhDate] = useState('')
   const [fpDepositPaid, setFpDepositPaid] = useState(false)
+  const [fpInvoiceAmt, setFpInvoiceAmt] = useState('')
   const [fpStatus, setFpStatus] = useState<'unscheduled' | 'planned' | 'paid'>('unscheduled')
   const [fpPlanned, setFpPlanned] = useState('')
   const [fpNote, setFpNote] = useState('')
+  const [qaRejectStage, setQaRejectStage] = useState<string | null>(null)
+  const [qaRejectReason, setQaRejectReason] = useState('')
   const [saving, setSaving] = useState(false)
   const [toast, setToast] = useState('')
 
@@ -122,16 +124,18 @@ export const OrderDetailDrawer: React.FC<Props> = ({
       setPreSamplePathInput(data.pre_sample_path || '')
       setLabTestPathInput(data.lab_test_report_path || '')
       setReportPathInput(data.inspection_report_path || '')
-      setInspectionStatus(data.inspection_status)
       setQcNotes(data.qc_notes || '')
       setSpecialFlag(data.is_special_concession)
       setFpType(data.factory_payment_type || 'cod')
       setFpCreditDays(String(data.factory_payment_credit_days || 30))
       setFpWhDate(data.warehouse_in_date || '')
       setFpDepositPaid(Boolean(data.factory_deposit_paid))
+      setFpInvoiceAmt(data.factory_invoice_amount != null ? String(data.factory_invoice_amount) : '')
       setFpStatus(data.factory_payment_status || 'unscheduled')
       setFpPlanned(data.factory_payment_planned_date || '')
       setFpNote(data.factory_payment_note || '')
+      setQaRejectStage(null)
+      setQaRejectReason('')
     } finally {
       setLoading(false)
     }
@@ -304,8 +308,8 @@ export const OrderDetailDrawer: React.FC<Props> = ({
       showToast('请先填写工艺单内部路径')
       return
     }
-    if ((action === 'reject' || action === 'revise_artwork') && !artworkActionReason.trim()) {
-      showToast(action === 'reject' ? '退回业务修改必须填写退回原因' : '更新新版工艺单必须填写变更说明')
+    if (action === 'reject' && !artworkActionReason.trim()) {
+      showToast('退回业务修改必须填写退回原因')
       return
     }
     setSaving(true)
@@ -317,12 +321,12 @@ export const OrderDetailDrawer: React.FC<Props> = ({
       })
       showToast(
         action === 'submit'
-          ? '工艺单已提交（系统自动记录今日时间），球已转交跟单发工厂'
+          ? '工艺单已提交（系统自动记录今日时间），已转交跟单发工厂'
           : action === 'approve'
           ? '已确认工艺单发送工厂并闭环'
           : action === 'reject'
           ? '已退回业务修改，业务端已重新亮红灯'
-          : '已更新新版工艺单路径，球已重新转交跟单重发工厂'
+          : '已更新新版工艺单，已重新转交跟单待办重发工厂'
       )
       await load()
       onChanged()
@@ -333,23 +337,60 @@ export const OrderDetailDrawer: React.FC<Props> = ({
     }
   }
 
-  const handleSaveQa = async () => {
+  const handleSaveSingleQaPath = async (field: QualityPathField, value: string, label: string) => {
     if (!order) return
-    if (inspectionStatus === 'passed' && !reportPathInput.trim()) {
-      showToast('验货结论标为「验货合格」闭环前，必须先填写验货报告路径')
+    setSaving(true)
+    try {
+      await api.updateOrder(order.id, { [field]: value.trim() })
+      showToast(`${label}已独立保存并留痕`)
+      await load()
+      onChanged()
+    } catch (e: any) {
+      showToast(e.message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleQaStageAction = async (
+    stageKey: 'pre_sample' | 'lab_test' | 'bulk_sample' | 'inspection',
+    action: string,
+    extra?: { pathField?: QualityPathField; pathValue?: string; reason?: string }
+  ) => {
+    if (!order) return
+    if (action === 'reject' && !extra?.reason?.trim()) {
+      showToast('退回时必须填写原因')
       return
     }
     setSaving(true)
     try {
+      const payload: Record<string, any> = { action }
+      if (extra?.pathField && extra.pathValue !== undefined) {
+        payload[extra.pathField] = extra.pathValue.trim()
+      }
+      if (extra?.reason) payload.reason = extra.reason.trim()
+      await api.updateMilestone(order.id, stageKey, payload)
+      setQaRejectStage(null)
+      setQaRejectReason('')
+      showToast('品质节点状态已独立更新并留痕')
+      await load()
+      onChanged()
+    } catch (e: any) {
+      showToast(e.message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleSaveSpecialFlag = async () => {
+    if (!order) return
+    setSaving(true)
+    try {
       await api.updateOrder(order.id, {
-        pre_sample_path: preSamplePathInput.trim(),
-        lab_test_report_path: labTestPathInput.trim(),
-        inspection_status: inspectionStatus,
-        inspection_report_path: reportPathInput.trim(),
-        qc_notes: qcNotes,
         is_special_concession: specialFlag,
+        qc_notes: qcNotes,
       })
-      showToast('品质记录与路径已保存')
+      showToast('特采状态已保存')
       await load()
       onChanged()
     } catch (e: any) {
@@ -373,6 +414,7 @@ export const OrderDetailDrawer: React.FC<Props> = ({
         factory_payment_credit_days: fpType === 'cod' ? null : Number(fpCreditDays) || 30,
         warehouse_in_date: fpWhDate || null,
         factory_deposit_paid: fpType === 'deposit_balance' ? fpDepositPaid : false,
+        factory_invoice_amount: fpInvoiceAmt.trim() === '' ? null : Number(fpInvoiceAmt),
         factory_payment_status: targetStatus,
         factory_payment_planned_date: targetStatus === 'unscheduled' ? null : fpPlanned || null,
         factory_payment_note: fpNote.trim(),
@@ -837,7 +879,7 @@ export const OrderDetailDrawer: React.FC<Props> = ({
                           </span>
                           {awMs.holder_name && awMs.status !== 'done' && (
                             <span className="text-[11px] text-slate-500">
-                              持球：{awMs.holder_role_label}·{awMs.holder_name}
+                              责任人：{awMs.holder_role_label}·{awMs.holder_name}
                             </span>
                           )}
                         </div>
@@ -887,7 +929,7 @@ export const OrderDetailDrawer: React.FC<Props> = ({
                             placeholder={
                               canRejectAw
                                 ? '退回业务修改时必填原因（如：缺外箱条码/尺寸冲突）...'
-                                : '更新新版工艺单时必填变更说明（提交后自动催跟单重发厂）...'
+                                : '选填：说明本次工艺单更新内容（不填也可直接通知跟单重发）...'
                             }
                             className="w-full bg-white border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 text-xs focus:border-[#EA5504] focus:outline-none"
                           />
@@ -1028,152 +1070,200 @@ export const OrderDetailDrawer: React.FC<Props> = ({
                 </div>
               )}
 
-              {/* 2. 品质双控点 & 三类品质报告路径（产前样 / 第三方检测 / 验货报告；财务端口隐藏） */}
-              {!isFinance && (
-              <div className="bg-white rounded-xl p-4 border border-[#E6E9EF] space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-1.5">
-                    <FolderOpen className="w-4 h-4 text-[#EA5504]" />
-                    品质管控与路径闭环档案（产前样 / 第三方检测 / 验货报告）
-                  </h3>
-                  <span className="text-[11px] text-slate-400">品质岗位（QA）可编辑</span>
-                </div>
-
-                {/* 已填写路径快速复制/打开卡片 */}
-                {(
-                  [
-                    {
-                      key: 'pre_sample_path' as QualityPathField,
-                      title: '产前样路径',
-                      value: order.pre_sample_path,
-                    },
-                    {
-                      key: 'lab_test_report_path' as QualityPathField,
-                      title: '第三方检测报告路径',
-                      value: order.lab_test_report_path,
-                    },
-                    {
-                      key: 'inspection_report_path' as QualityPathField,
-                      title: `验货报告路径（${
-                        order.inspection_status === 'passed'
-                          ? '验货合格'
-                          : order.inspection_status === 'failed'
-                          ? '验货不合格'
-                          : '待判定'
-                      }）`,
-                      value: order.inspection_report_path,
-                    },
-                  ] as const
-                )
-                  .filter((item) => !!item.value)
-                  .map((item) => (
-                    <div
-                      key={item.key}
-                      className="flex items-center justify-between gap-2 bg-emerald-50/70 border border-emerald-200 rounded-xl px-3 py-2"
-                    >
-                      <div className="min-w-0">
-                        <div className="text-[11px] text-emerald-700 font-medium">{item.title}</div>
-                        <div className="text-xs font-mono text-slate-800 truncate">{item.value}</div>
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {item.value.startsWith('http') ? (
-                          <a
-                            href={item.value}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="px-2.5 py-1.5 rounded-lg bg-[#00C875] text-white text-xs font-medium flex items-center gap-1"
-                          >
-                            打开 <ExternalLink className="w-3 h-3" />
-                          </a>
-                        ) : (
-                          <button
-                            onClick={() => handleCopyPath(item.value, item.key)}
-                            className="px-2.5 py-1.5 rounded-lg bg-[#00C875] hover:bg-emerald-600 text-white text-xs font-medium flex items-center gap-1"
-                          >
-                            {copiedPathKey === item.key ? (
-                              <Check className="w-3.5 h-3.5" />
-                            ) : (
-                              <Copy className="w-3.5 h-3.5" />
+              {/* 2. 品质模块拆分为独立子模块（产前样 / 第三方检测 / 验货报告 / 大货样，各自独立保存互不阻塞；财务隐藏） */}
+              {!isFinance && (() => {
+                const qaModules: {
+                  key: 'pre_sample' | 'lab_test' | 'inspection' | 'bulk_sample'
+                  title: string
+                  pathField?: QualityPathField
+                  pathValue?: string
+                  setPathValue?: (v: string) => void
+                }[] = [
+                  {
+                    key: 'pre_sample',
+                    title: '产前样',
+                    pathField: 'pre_sample_path',
+                    pathValue: preSamplePathInput,
+                    setPathValue: setPreSamplePathInput,
+                  },
+                  {
+                    key: 'lab_test',
+                    title: '第三方检测',
+                    pathField: 'lab_test_report_path',
+                    pathValue: labTestPathInput,
+                    setPathValue: setLabTestPathInput,
+                  },
+                  {
+                    key: 'inspection',
+                    title: '验货报告',
+                    pathField: 'inspection_report_path',
+                    pathValue: reportPathInput,
+                    setPathValue: setReportPathInput,
+                  },
+                  {
+                    key: 'bulk_sample',
+                    title: '大货样',
+                  },
+                ]
+                const hasOpenSpecial = order.open_alerts.some((a) => a.alert_type === 'qa_special')
+                return (
+                  <div className="space-y-3">
+                    {qaModules.map((mod) => {
+                      const ms = order.milestones.find((m) => m.stage_key === mod.key)
+                      if (!ms) return null
+                      const savedPath = mod.pathField ? order[mod.pathField] : ''
+                      const badgeCls =
+                        ms.traffic_light.light === 'green'
+                          ? 'bg-emerald-100 text-emerald-700'
+                          : ms.traffic_light.light === 'red'
+                          ? 'bg-red-100 text-[#E2445C]'
+                          : ms.traffic_light.light === 'yellow'
+                          ? 'bg-amber-100 text-amber-800'
+                          : 'bg-slate-100 text-slate-600'
+                      return (
+                        <div key={mod.key} className="bg-white rounded-xl p-4 border border-[#E6E9EF] space-y-2.5 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <FolderOpen className="w-4 h-4 text-[#EA5504]" />
+                              <span className="text-sm font-semibold text-slate-800">{mod.title}</span>
+                              <span className={`text-[10px] px-2 py-0.5 rounded-full font-medium ${badgeCls}`}>
+                                {ms.traffic_light.label}
+                              </span>
+                              {ms.holder_name && ms.status !== 'done' && ms.status !== 'na' && (
+                                <span className="text-[11px] text-slate-500">
+                                  责任人：{ms.holder_role_label}·{ms.holder_name}
+                                </span>
+                              )}
+                              {ms.planned_date && ms.status !== 'done' && ms.status !== 'na' && (
+                                <span className="text-[11px] text-slate-400">计划：{ms.planned_date}</span>
+                              )}
+                            </div>
+                            {savedPath && (
+                              savedPath.startsWith('http') ? (
+                                <a
+                                  href={savedPath}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="px-2 py-1 rounded-lg bg-[#00C875] text-white text-[11px] font-medium inline-flex items-center gap-1"
+                                >
+                                  打开 <ExternalLink className="w-3 h-3" />
+                                </a>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyPath(savedPath, mod.pathField!)}
+                                  className="px-2 py-1 rounded-lg bg-[#00C875] hover:bg-emerald-600 text-white text-[11px] font-medium inline-flex items-center gap-1"
+                                >
+                                  {copiedPathKey === mod.pathField ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                                  {copiedPathKey === mod.pathField ? '已复制' : '复制路径'}
+                                </button>
+                              )
                             )}
-                            {copiedPathKey === item.key ? '已复制' : '复制路径'}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  ))}
+                          </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                  <div>
-                    <label className="text-slate-500 block mb-1">
-                      产前样路径<span className="text-[#E2445C] ml-0.5">*</span>
-                      <span className="text-[10px] text-slate-400 ml-1">（产前样/特采闭环必填）</span>
-                    </label>
-                    <input
-                      type="text"
-                      value={preSamplePathInput}
-                      disabled={!canEditQa}
-                      onChange={(e) => setPreSamplePathInput(e.target.value)}
-                      placeholder={QUALITY_PATH_META.pre_sample_path.placeholder}
-                      className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 font-mono text-xs bg-white disabled:bg-slate-50"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-slate-500 block mb-1">
-                      第三方检测报告路径
-                      {order.requires_lab_test && <span className="text-[#E2445C] ml-0.5">*</span>}
-                      <span className="text-[10px] text-slate-400 ml-1">（检测/涉检特采闭环必填）</span>
-                    </label>
-                    <input
-                      type="text"
-                      value={labTestPathInput}
-                      disabled={!canEditQa}
-                      onChange={(e) => setLabTestPathInput(e.target.value)}
-                      placeholder={QUALITY_PATH_META.lab_test_report_path.placeholder}
-                      className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 font-mono text-xs bg-white disabled:bg-slate-50"
-                    />
-                  </div>
-                </div>
+                          {ms.last_reject_reason && (
+                            <div className="bg-red-50 border border-red-200 text-red-900 rounded-lg px-2.5 py-1.5 text-[11px]">
+                              <strong>退回原因：</strong>{ms.last_reject_reason}
+                            </div>
+                          )}
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                  <div>
-                    <label className="text-slate-500 block mb-1">验货结论</label>
-                    <select
-                      value={inspectionStatus}
-                      disabled={!canEditQa}
-                      onChange={(e) => setInspectionStatus(e.target.value as any)}
-                      className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 bg-white disabled:bg-slate-50"
-                    >
-                      <option value="pending">待验货</option>
-                      <option value="passed">验货合格（需有路径）</option>
-                      <option value="failed">验货不合格（触发红灯）</option>
-                    </select>
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="text-slate-500 block mb-1">
-                      验货报告路径<span className="text-[#E2445C] ml-0.5">*</span>
-                      <span className="text-[10px] text-slate-400 ml-1">（验货闭环必填）</span>
-                    </label>
-                    <input
-                      type="text"
-                      value={reportPathInput}
-                      disabled={!canEditQa}
-                      onChange={(e) => setReportPathInput(e.target.value)}
-                      placeholder={QUALITY_PATH_META.inspection_report_path.placeholder}
-                      className={`w-full border rounded-lg px-2.5 py-1.5 font-mono text-xs bg-white disabled:bg-slate-50 ${
-                        inspectionStatus === 'passed' && !reportPathInput.trim()
-                          ? 'border-[#E2445C] bg-red-50/40'
-                          : 'border-[#E6E9EF]'
-                      }`}
-                    />
-                  </div>
-                </div>
+                          {mod.pathField && mod.setPathValue && (
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={mod.pathValue || ''}
+                                disabled={!canEditQa}
+                                onChange={(e) => mod.setPathValue!(e.target.value)}
+                                placeholder={QUALITY_PATH_META[mod.pathField].placeholder}
+                                className="flex-1 border border-[#E6E9EF] focus:border-[#EA5504] rounded-lg px-2.5 py-1.5 font-mono text-xs bg-white disabled:bg-slate-50 focus:outline-none"
+                              />
+                              {canEditQa && (
+                                <button
+                                  type="button"
+                                  disabled={saving}
+                                  onClick={() =>
+                                    handleSaveSingleQaPath(
+                                      mod.pathField!,
+                                      mod.pathValue || '',
+                                      QUALITY_PATH_META[mod.pathField!].label
+                                    )
+                                  }
+                                  className="px-2.5 py-1.5 rounded-lg border border-[#E6E9EF] hover:border-[#EA5504] hover:text-[#EA5504] text-slate-700 font-medium shrink-0"
+                                >
+                                  保存路径
+                                </button>
+                              )}
+                            </div>
+                          )}
 
-                {(() => {
-                  const hasOpenSpecial = order.open_alerts.some((a) => a.alert_type === 'qa_special')
-                  return (
-                    <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                          {ms.available_actions.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5 pt-0.5">
+                              {ms.available_actions.map((act) => {
+                                const btnStyle =
+                                  act.style === 'success'
+                                    ? 'bg-[#00C875] hover:bg-emerald-600 text-white'
+                                    : act.style === 'primary'
+                                    ? 'bg-[#EA5504] hover:bg-[#D14900] text-white'
+                                    : act.style === 'danger'
+                                    ? 'bg-[#E2445C] hover:bg-rose-600 text-white'
+                                    : 'bg-[#F6F7FB] hover:bg-slate-200 text-slate-700 border border-[#E6E9EF]'
+                                return (
+                                  <button
+                                    key={act.action}
+                                    type="button"
+                                    disabled={saving}
+                                    onClick={() => {
+                                      if (act.requires_reason) {
+                                        setQaRejectStage(`${mod.key}:${act.action}`)
+                                        setQaRejectReason('')
+                                      } else {
+                                        handleQaStageAction(mod.key, act.action, {
+                                          pathField: mod.pathField,
+                                          pathValue: mod.pathValue,
+                                        })
+                                      }
+                                    }}
+                                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium transition ${btnStyle}`}
+                                  >
+                                    {act.label}
+                                  </button>
+                                )
+                              })}
+                            </div>
+                          )}
+
+                          {qaRejectStage?.startsWith(`${mod.key}:`) && (
+                            <div className="flex gap-1.5 pt-1">
+                              <input
+                                value={qaRejectReason}
+                                onChange={(e) => setQaRejectReason(e.target.value)}
+                                placeholder="必填：输入退回/重开原因..."
+                                className="flex-1 bg-white border border-red-300 rounded-lg px-2.5 py-1 text-xs focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() =>
+                                  handleQaStageAction(
+                                    mod.key,
+                                    qaRejectStage.split(':')[1],
+                                    { reason: qaRejectReason }
+                                  )
+                                }
+                                className="px-3 py-1 rounded-lg bg-[#E2445C] text-white text-xs font-medium"
+                              >
+                                确认提交
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })}
+
+                    {/* 独立特采/带病下行标记条 */}
+                    <div className="bg-white rounded-xl p-3.5 border border-[#E6E9EF] flex flex-wrap items-center justify-between gap-2 text-xs">
                       <div>
-                        <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                        <label className="flex items-center gap-2 text-slate-700 cursor-pointer">
                           <input
                             type="checkbox"
                             checked={specialFlag}
@@ -1185,24 +1275,24 @@ export const OrderDetailDrawer: React.FC<Props> = ({
                         </label>
                         {hasOpenSpecial && (
                           <p className="text-[11px] text-[#EA5504] mt-0.5 pl-6">
-                            存在未闭环的特采警示，请在下方补齐路径并点击「关闭警示」完成特采闭环。
+                            存在未闭环的特采警示，请在下方补齐路径并关闭特采警示。
                           </p>
                         )}
                       </div>
                       {canEditQa && (
                         <button
-                          onClick={handleSaveQa}
+                          type="button"
+                          onClick={handleSaveSpecialFlag}
                           disabled={saving}
-                          className="px-3.5 py-1.5 rounded-lg bg-[#EA5504] hover:bg-[#D14900] text-white text-xs font-medium"
+                          className="px-3 py-1.5 rounded-lg bg-[#EA5504] hover:bg-[#D14900] text-white text-xs font-medium"
                         >
-                          保存品质记录
+                          保存特采标记
                         </button>
                       )}
                     </div>
-                  )
-                })()}
-              </div>
-              )}
+                  </div>
+                )
+              })()}
 
               {/* 3. 警示闭环单（每个警示必须明确关闭责任人） */}
               <div className="bg-white rounded-xl p-4 border border-[#E6E9EF] space-y-3">
@@ -1416,7 +1506,7 @@ export const OrderDetailDrawer: React.FC<Props> = ({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-1.5">
                       <Wallet className="w-4 h-4 text-[#EA5504]" />
-                      工厂付款台账（跟单维护）
+                      进仓付款（跟单维护 · 填完方可归档）
                     </h3>
                     <div className="flex items-center gap-2 text-[11px]">
                       <span className="text-slate-400">
@@ -1519,7 +1609,7 @@ export const OrderDetailDrawer: React.FC<Props> = ({
                     </div>
                   )}
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
                     <div>
                       <label className="text-slate-500 block mb-1">预计付款日期（可手调）</label>
                       <input
@@ -1534,7 +1624,19 @@ export const OrderDetailDrawer: React.FC<Props> = ({
                       />
                     </div>
                     <div>
-                      <label className="text-slate-500 block mb-1">实际付款日期（点按钮自动记录）</label>
+                      <label className="text-slate-500 block mb-1">开票金额（扣款后实开）</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={fpInvoiceAmt}
+                        disabled={!canEditFactoryPayment}
+                        onChange={(e) => setFpInvoiceAmt(e.target.value)}
+                        placeholder={order.total_amount != null ? `采购 ¥${order.total_amount}` : '填写开票金额'}
+                        className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 bg-white disabled:bg-slate-50"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-slate-500 block mb-1">实际付款日期（点按钮记录）</label>
                       <div className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 bg-slate-50 text-slate-600 font-mono">
                         {order.factory_payment_date || '待确认已付款'}
                       </div>

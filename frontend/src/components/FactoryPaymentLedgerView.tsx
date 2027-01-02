@@ -26,6 +26,7 @@ interface Props {
   refreshTick: number
   onSelectOrder: (id: number) => void
   onToast: (msg: string) => void
+  onChanged?: () => void
 }
 
 const DEPARTMENTS = ['ALL', '71司', '73司', '76司', '79司', '80司']
@@ -65,6 +66,7 @@ export const FactoryPaymentLedgerView: React.FC<Props> = ({
   refreshTick,
   onSelectOrder,
   onToast,
+  onChanged,
 }) => {
   const [items, setItems] = useState<FactoryPaymentLedgerItem[]>([])
   const [suppliers, setSuppliers] = useState<string[]>([])
@@ -104,6 +106,7 @@ export const FactoryPaymentLedgerView: React.FC<Props> = ({
   const [fpCreditDays, setFpCreditDays] = useState('30')
   const [fpWhDate, setFpWhDate] = useState('')
   const [fpDepositPaid, setFpDepositPaid] = useState(false)
+  const [fpInvoiceAmt, setFpInvoiceAmt] = useState('')
   const [fpStatus, setFpStatus] = useState<'unscheduled' | 'planned' | 'paid'>('unscheduled')
   const [fpPlanned, setFpPlanned] = useState('')
   const [fpNote, setFpNote] = useState('')
@@ -141,6 +144,7 @@ export const FactoryPaymentLedgerView: React.FC<Props> = ({
     setFpCreditDays(String(row.factory_payment_credit_days || 30))
     setFpWhDate(row.warehouse_in_date || '')
     setFpDepositPaid(Boolean(row.factory_deposit_paid))
+    setFpInvoiceAmt(row.factory_invoice_amount != null ? String(row.factory_invoice_amount) : '')
     setFpStatus(presetPaid ? 'paid' : row.factory_payment_status || 'unscheduled')
     setFpPlanned(row.factory_payment_planned_date || '')
     setFpNote(row.factory_payment_note || '')
@@ -160,6 +164,7 @@ export const FactoryPaymentLedgerView: React.FC<Props> = ({
         factory_payment_credit_days: fpType === 'cod' ? null : Number(fpCreditDays) || 30,
         warehouse_in_date: fpWhDate || null,
         factory_deposit_paid: fpType === 'deposit_balance' ? fpDepositPaid : false,
+        factory_invoice_amount: fpInvoiceAmt.trim() === '' ? null : Number(fpInvoiceAmt),
         factory_payment_status: targetStatus,
         factory_payment_planned_date: targetStatus === 'unscheduled' ? null : fpPlanned || null,
         factory_payment_note: fpNote.trim(),
@@ -176,7 +181,8 @@ export const FactoryPaymentLedgerView: React.FC<Props> = ({
           : `已更新 ${editing.po_contract_no} 付款排期`
       )
       setEditing(null)
-      load()
+      await load()
+      onChanged?.()
     } catch (e: any) {
       onToast(e.message || '保存失败')
     } finally {
@@ -194,7 +200,8 @@ export const FactoryPaymentLedgerView: React.FC<Props> = ({
           ? `已恢复 ${row.po_contract_no} 至待跟进付款台账`
           : `已将 ${row.po_contract_no} 付款记录归档`
       )
-      load()
+      await load()
+      onChanged?.()
     } catch (e: any) {
       onToast(e.message || '归档操作失败')
     }
@@ -235,7 +242,9 @@ export const FactoryPaymentLedgerView: React.FC<Props> = ({
     }[] = []
 
     const sumAmt = (rows: FactoryPaymentLedgerItem[]) =>
-      summary.price_visible ? rows.reduce((acc, r) => acc + (r.total_amount || 0), 0) : null
+      summary.price_visible
+        ? rows.reduce((acc, r) => acc + (r.factory_invoice_amount ?? r.total_amount ?? 0), 0)
+        : null
 
     if (overdue.length > 0) {
       groups.push({
@@ -341,7 +350,7 @@ export const FactoryPaymentLedgerView: React.FC<Props> = ({
         .filter(Boolean)
         .sort()[0]
       const unpaidAmt = summary.price_visible
-        ? unpaidRows.reduce((acc, r) => acc + (r.total_amount || 0), 0)
+        ? unpaidRows.reduce((acc, r) => acc + (r.factory_invoice_amount ?? r.total_amount ?? 0), 0)
         : null
       return { name, rows, overdue, unpaidCount: unpaidRows.length, unpaidAmt, nextDate }
     })
@@ -358,7 +367,10 @@ export const FactoryPaymentLedgerView: React.FC<Props> = ({
               <th className="py-2.5 px-2.5 text-left font-medium min-w-[115px]">付款类型 / 条款</th>
               <th className="py-2.5 px-2.5 text-left font-medium min-w-[120px]">进仓 / 到期日</th>
               {summary.price_visible && (
-                <th className="py-2.5 px-2.5 text-right font-medium min-w-[92px]">采购总额</th>
+                <>
+                  <th className="py-2.5 px-2.5 text-right font-medium min-w-[92px]">采购总额</th>
+                  <th className="py-2.5 px-2.5 text-right font-medium min-w-[100px]">开票金额</th>
+                </>
               )}
               <th className="py-2.5 px-2.5 text-center font-medium min-w-[100px]">预计付款日</th>
               <th className="py-2.5 px-2.5 text-center font-medium min-w-[98px]">实际付款日</th>
@@ -434,9 +446,36 @@ export const FactoryPaymentLedgerView: React.FC<Props> = ({
                   )}
                 </td>
                 {summary.price_visible && (
-                  <td className="py-2.5 px-2.5 text-right font-semibold text-slate-800 tabular-nums">
-                    {r.total_amount != null ? `¥${r.total_amount.toLocaleString()}` : '—'}
-                  </td>
+                  <>
+                    <td className="py-2.5 px-2.5 text-right font-medium text-slate-600 tabular-nums">
+                      {r.total_amount != null ? `¥${r.total_amount.toLocaleString()}` : '—'}
+                    </td>
+                    <td className="py-2.5 px-2.5 text-right tabular-nums">
+                      {r.factory_invoice_amount != null ? (
+                        <div>
+                          <div className="font-semibold text-slate-900">
+                            ¥{r.factory_invoice_amount.toLocaleString()}
+                          </div>
+                          {r.total_amount != null && r.factory_invoice_amount !== r.total_amount && (
+                            <div className="text-[10px] text-[#EA5504]">
+                              差额 {r.factory_invoice_amount - r.total_amount > 0 ? '+' : ''}
+                              {(r.factory_invoice_amount - r.total_amount).toFixed(2)}
+                            </div>
+                          )}
+                        </div>
+                      ) : canEdit ? (
+                        <button
+                          type="button"
+                          onClick={() => openEditor(r, false)}
+                          className="text-[11px] text-[#0073EA] hover:underline"
+                        >
+                          填写开票额
+                        </button>
+                      ) : (
+                        <span className="text-slate-300">—</span>
+                      )}
+                    </td>
+                  </>
                 )}
                 <td className="py-2.5 px-2.5 text-center font-mono font-semibold text-slate-800">
                   {r.factory_payment_planned_date || <span className="text-slate-300 font-normal">待排期</span>}
@@ -537,8 +576,14 @@ export const FactoryPaymentLedgerView: React.FC<Props> = ({
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 bg-[#F6F7FB] rounded-lg px-2.5 py-1.5">
               <span>预计：{r.factory_payment_planned_date || '待排'}</span>
               <span>实付：{r.factory_payment_date || '—'}</span>
-              {summary.price_visible && r.total_amount != null && (
-                <span className="font-semibold text-slate-800">¥{r.total_amount.toLocaleString()}</span>
+              {summary.price_visible && (
+                <span className="font-semibold text-slate-800">
+                  {r.factory_invoice_amount != null
+                    ? `开票 ¥${r.factory_invoice_amount.toLocaleString()}`
+                    : r.total_amount != null
+                    ? `采购 ¥${r.total_amount.toLocaleString()}`
+                    : '—'}
+                </span>
               )}
             </div>
             {canEdit && (
@@ -1033,10 +1078,27 @@ export const FactoryPaymentLedgerView: React.FC<Props> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-slate-500 mb-1">实际付款日（点按钮自动记录）</label>
-                  <div className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 bg-slate-50 text-slate-600 font-mono">
-                    {editing.factory_payment_date || '待确认已付款'}
-                  </div>
+                  <label className="block text-slate-500 mb-1">开票金额（跟单按扣款后实开填写）</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    disabled={!canEdit}
+                    value={fpInvoiceAmt}
+                    onChange={(e) => setFpInvoiceAmt(e.target.value)}
+                    placeholder={
+                      editing.total_amount != null
+                        ? `采购总额 ¥${editing.total_amount}`
+                        : '输入实际开票金额'
+                    }
+                    className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 disabled:bg-slate-50"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-slate-500 mb-1">实际付款日（点按钮自动记录）</label>
+                <div className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 bg-slate-50 text-slate-600 font-mono">
+                  {editing.factory_payment_date || '待确认已付款'}
                 </div>
               </div>
 

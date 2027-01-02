@@ -247,6 +247,7 @@ def seed_initial_data(db: Session) -> None:
                 "inspection_report_path": r"\\fileserver\share\QA_Reports\2027\PO2027B002-1_PASS.pdf",
                 "shipment_no": "SHP-202701-C01",
                 "done_stages": ["contract_sign", "artwork", "pre_sample", "material_ready", "production_start", "bulk_sample", "goods_ready", "inspection"],
+                "na_stages": ["lab_test"],
                 "in_review_stages": ["shipping_docs"],
             },
             {
@@ -352,6 +353,7 @@ def seed_initial_data(db: Session) -> None:
         created_orders = []
         for d in demo_orders:
             done_stages = set(d.pop("done_stages", []))
+            na_stages = set(d.pop("na_stages", []))
             in_review_stages = set(d.pop("in_review_stages", []))
             waiting_partner_stages = set(d.pop("waiting_partner_stages", []))
             issue_stages = d.pop("issue_stages", {})
@@ -378,6 +380,9 @@ def seed_initial_data(db: Session) -> None:
                     ms.status = "done"
                     ms.actual_date = today - timedelta(days=2)
                     ms.updated_by = o.merchandiser_name
+                elif ms.stage_key in na_stages:
+                    ms.status = "na"
+                    ms.updated_by = qa_default
                 elif ms.stage_key in in_review_stages:
                     ms.status = "in_review"
                     ms.submitted_at = datetime.utcnow()

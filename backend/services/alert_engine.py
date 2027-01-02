@@ -225,7 +225,7 @@ def get_stage_workflow(stage_key: str) -> dict:
 
 
 def compute_initial_holder_role(stage_key: str, status: str) -> str:
-    """按节点配置与当前状态计算应持球岗位"""
+    """按节点配置与当前状态计算当前责任人岗位"""
     if status in ("done", "na"):
         return ""
     wf = get_stage_workflow(stage_key)
@@ -270,7 +270,7 @@ def get_template_for_customer(db: Session, customer_name: str) -> list[dict]:
 
 
 def build_milestones_for_order(db: Session, order: OrderItem, template_stages: Optional[list[dict]] = None) -> list[OrderMilestone]:
-    """按客户模板和基准交期生成 10 个订单节点计划日与初始持球人"""
+    """按客户模板和基准交期生成 10 个订单节点计划日与当前责任人"""
     stages = template_stages or get_template_for_customer(db, order.customer_name)
     base_dt = get_base_delivery_date(order)
     ord_dt = order.order_date or date.today()
@@ -298,10 +298,8 @@ def build_milestones_for_order(db: Session, order: OrderItem, template_stages: O
         owner_role = wf.get("closer_role", st.get("owner_role", "merchandiser"))
         owner_name = resolve_role_person_name(db, order, owner_role)
 
+        # 只要下单，品质的产前样、第三方检测、大货样均以 pending 形成品质待办（品质定计划推送或点无需此项后消灯）
         status = "pending"
-        # 不需要第三方检测的订单默认标记无需测试(na)，品质随时可重新启用
-        if key == "lab_test" and not order.requires_lab_test:
-            status = "na"
 
         holder_role = compute_initial_holder_role(key, status)
         holder_name = resolve_role_person_name(db, order, holder_role) if holder_role else ""
@@ -562,38 +560,42 @@ def compute_milestone_traffic_light(
             return {**dl, "sub_label": sub}
 
         if ms.status == "in_review":
-            # 球已交到收口方
+            # 已交到收口方
             is_over, days_over = _is_in_review_overdue(ms, today)
+            is_artwork_revised = ms.stage_key == "artwork" and int(ms.revision_count or 0) > 0
             if viewer_role == submitter:
-                # 提交方视角：自己这棒已交完 -> 绿灯！副标提示对方是否超期
                 sub = (
                     f"{ROLE_SHORT_LABELS.get(closer, '')}超{days_over}天"
                     if is_over
-                    else wf["waiting_close_text"]
+                    else ("待跟单重发" if is_artwork_revised else wf["waiting_close_text"])
                 )
                 return {
                     "light": "green",
-                    "label": wf["submitted_done_text"],
+                    "label": "新版已提·待重发" if is_artwork_revised else wf["submitted_done_text"],
                     "sub_label": sub,
                     "days_diff": 0,
                 }
             # 收口方 & 管理层/其他全局视角：亮黄灯或红灯
             if is_over:
                 label = (
-                    f"超{days_over}天未发厂"
-                    if ms.stage_key == "artwork"
-                    else f"超{days_over}天{wf['waiting_close_text']}"
+                    f"超{days_over}天未重发"
+                    if is_artwork_revised
+                    else (
+                        f"超{days_over}天未发厂"
+                        if ms.stage_key == "artwork"
+                        else f"超{days_over}天{wf['waiting_close_text']}"
+                    )
                 )
                 return {
                     "light": "red",
                     "label": label,
-                    "sub_label": f"待{ROLE_SHORT_LABELS.get(closer, '')}" if is_global_observer else "",
+                    "sub_label": f"责任人:{ROLE_SHORT_LABELS.get(closer, '')}" if is_global_observer else "",
                     "days_diff": -days_over,
                 }
             return {
                 "light": "yellow",
-                "label": wf["waiting_close_text"],
-                "sub_label": f"待{ROLE_SHORT_LABELS.get(closer, '')}" if is_global_observer else "",
+                "label": "新版待重发厂" if is_artwork_revised else wf["waiting_close_text"],
+                "sub_label": f"责任人:{ROLE_SHORT_LABELS.get(closer, '')}" if is_global_observer else "",
                 "days_diff": 0,
             }
 
@@ -619,7 +621,7 @@ def compute_milestone_traffic_light(
         closer = wf["closer_role"]  # qa
 
         if ms.status == "pending":
-            # 初始态：球在品质，等品质确认/调整计划日后推送给业务/跟单
+            # 初始态：下单即形成品质待办（黄灯待推送 / 逾期红灯），推送给业务或跟单后品质端待办结束变灰
             if viewer_role == partner:
                 return {
                     "light": "gray",
@@ -628,14 +630,14 @@ def compute_milestone_traffic_light(
                     "days_diff": None,
                 }
             dl = _deadline_light(ms.planned_date, today)
-            if dl["light"] == "idle":
-                return {
-                    "light": "idle",
-                    "label": wf["waiting_push_text"],
-                    "sub_label": ms.planned_date.strftime("计%m/%d") if ms.planned_date else "",
-                    "days_diff": dl["days_diff"],
-                }
-            return {**dl, "sub_label": wf["waiting_push_text"]}
+            if dl["light"] == "red":
+                return {**dl, "sub_label": wf["waiting_push_text"]}
+            return {
+                "light": "yellow",
+                "label": wf["waiting_push_text"],
+                "sub_label": ms.planned_date.strftime("计%m/%d") if ms.planned_date else "待定计划日",
+                "days_diff": dl["days_diff"],
+            }
 
         if ms.status == "waiting_partner":
             # 品质已推送，球在业务/跟单手里
@@ -923,15 +925,26 @@ def refresh_order_alerts(db: Session, order: OrderItem) -> None:
             ref_str = (ms.submitted_at or ms.updated_at or datetime.utcnow()).strftime("%Y-%m-%d")
             if ms.stage_key == "artwork":
                 path_tip = f"（路径：{order.artwork_path}）" if order.artwork_path else ""
+                is_revised = int(ms.revision_count or 0) > 0
                 sev = "red" if is_over else "yellow"
-                title = (
-                    f"工艺单已提供超 {days_over} 天，跟单尚未发送工厂"
-                    if is_over
-                    else "业务已提供工艺单，请跟单 1 天内发送工厂"
-                )
-                desc = (
-                    f"业务已于 {ref_str} 提交工艺单{path_tip}，请跟单核对后点击「确认已发工厂」或「退回业务修改」（超 1 天自动升红灯）。"
-                )
+                if is_revised:
+                    title = (
+                        f"新版工艺单已更新超 {days_over} 天，跟单尚未重发工厂"
+                        if is_over
+                        else "业务已更新新版工艺单，请跟单重新发送工厂"
+                    )
+                    desc = (
+                        f"业务已于 {ref_str} 更新新版工艺单{path_tip}（修订第 {ms.revision_count} 次），请跟单核对后重新发给工厂并点击「确认已发工厂(闭环)」或「退回业务修改」。"
+                    )
+                else:
+                    title = (
+                        f"工艺单已提供超 {days_over} 天，跟单尚未发送工厂"
+                        if is_over
+                        else "业务已提供工艺单，请跟单 1 天内发送工厂"
+                    )
+                    desc = (
+                        f"业务已于 {ref_str} 提交工艺单{path_tip}，请跟单核对后点击「确认已发工厂」或「退回业务修改」（超 1 天自动升红灯）。"
+                    )
                 _ensure_open_alert(
                     db,
                     order,
@@ -994,7 +1007,7 @@ def refresh_order_alerts(db: Session, order: OrderItem) -> None:
             else:
                 stage_tip = wf.get("waiting_partner_text") if ms.status == "waiting_partner" else wf.get("waiting_push_text") or wf.get("waiting_submit_text") or ""
                 title = f"「{ms.stage_name}」已逾期 {-delta} 天" + (f"（{stage_tip}）" if stage_tip else "")
-                desc = f"计划日 {ms.planned_date.isoformat()}，当前持球责任人：{holder_name}。"
+                desc = f"计划日 {ms.planned_date.isoformat()}，当前责任人：{holder_name}。"
             _ensure_open_alert(
                 db,
                 order,
@@ -1016,7 +1029,7 @@ def refresh_order_alerts(db: Session, order: OrderItem) -> None:
                 stage_key=ms.stage_key,
                 severity="yellow",
                 title=f"「{ms.stage_name}」临期（剩余 {delta} 天）",
-                description=f"计划日 {ms.planned_date.isoformat()}，当前持球人：{holder_name}，请及时推进。",
+                description=f"计划日 {ms.planned_date.isoformat()}，当前责任人：{holder_name}，请及时推进。",
                 owner_role=holder_role,
                 owner_name=holder_name,
             )
@@ -1059,12 +1072,23 @@ def sync_handoff_alerts(db: Session) -> None:
         ref_str = (ms.submitted_at or ms.updated_at or datetime.utcnow()).strftime("%Y-%m-%d")
         if ms.stage_key == "artwork":
             path_tip = f"（路径：{o.artwork_path}）" if o.artwork_path else ""
-            target_title = (
-                f"工艺单已提供超 {days_over} 天，跟单尚未发送工厂"
-                if is_over
-                else "业务已提供工艺单，请跟单 1 天内发送工厂"
-            )
-            target_desc = f"业务已于 {ref_str} 提交工艺单{path_tip}，请跟单核对后点击「确认已发工厂」或「退回业务修改」（超 1 天自动升红灯）。"
+            is_revised = int(ms.revision_count or 0) > 0
+            if is_revised:
+                target_title = (
+                    f"新版工艺单已更新超 {days_over} 天，跟单尚未重发工厂"
+                    if is_over
+                    else "业务已更新新版工艺单，请跟单重新发送工厂"
+                )
+                target_desc = (
+                    f"业务已于 {ref_str} 更新新版工艺单{path_tip}（修订第 {ms.revision_count} 次），请跟单核对后重新发给工厂并点击「确认已发工厂(闭环)」或「退回业务修改」。"
+                )
+            else:
+                target_title = (
+                    f"工艺单已提供超 {days_over} 天，跟单尚未发送工厂"
+                    if is_over
+                    else "业务已提供工艺单，请跟单 1 天内发送工厂"
+                )
+                target_desc = f"业务已于 {ref_str} 提交工艺单{path_tip}，请跟单核对后点击「确认已发工厂」或「退回业务修改」（超 1 天自动升红灯）。"
         else:
             target_title = (
                 f"「{ms.stage_name}」已移交超 {days_over} 天，{wf.get('waiting_close_text', '待确认')}"
@@ -1131,13 +1155,13 @@ def build_daily_anomaly_markdown(db: Session, department: Optional[str] = None) 
         lines.append("✅ 今日所有在执行订单无逾期、无退回积压、无未闭环特采、无待确认预录。")
     else:
         if open_red:
-            lines.append("### 🔴 红灯逾期 / 退回重提 / 未回签 / 特采未闭环（需持球人立即处理）")
+            lines.append("### 🔴 红灯逾期 / 退回重提 / 未回签 / 特采未闭环（需责任人立即处理）")
             for a in open_red[:20]:
                 o = a.order_item
                 base_dt = get_base_delivery_date(o)
                 dt_str = base_dt.isoformat() if base_dt else "未定"
                 lines.append(
-                    f"- **[{o.department}·{o.customer_name}] `{o.po_contract_no}` ({o.customer_sku or o.product_code})**｜{a.title}｜交期 `{dt_str}`｜当前持球人：<font color=\"warning\">{a.owner_name}</font>"
+                    f"- **[{o.department}·{o.customer_name}] `{o.po_contract_no}` ({o.customer_sku or o.product_code})**｜{a.title}｜交期 `{dt_str}`｜责任人：<font color=\"warning\">{a.owner_name}</font>"
                 )
             if len(open_red) > 20:
                 lines.append(f"- ... 另有 {len(open_red) - 20} 条红灯，请登录系统查看完整列表")
@@ -1158,7 +1182,7 @@ def build_daily_anomaly_markdown(db: Session, department: Optional[str] = None) 
             for a in open_yellow[:10]:
                 o = a.order_item
                 lines.append(
-                    f"- [{o.department}] `{o.po_contract_no}`｜{a.title}｜持球人：{a.owner_name}"
+                    f"- [{o.department}] `{o.po_contract_no}`｜{a.title}｜责任人：{a.owner_name}"
                 )
 
     markdown = "\n".join(lines)

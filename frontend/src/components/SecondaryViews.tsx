@@ -38,7 +38,8 @@ export const AlertsCenterView: React.FC<{
   user: UserInfo
   onSelectOrder: (id: number) => void
   onToast: (msg: string) => void
-}> = ({ user, onSelectOrder, onToast }) => {
+  onChanged?: () => void
+}> = ({ user, onSelectOrder, onToast, onChanged }) => {
   const [alerts, setAlerts] = useState<OrderAlertItem[]>([])
   const [filterStatus, setFilterStatus] = useState('open')
   const [closingId, setClosingId] = useState<number | null>(null)
@@ -105,7 +106,8 @@ export const AlertsCenterView: React.FC<{
       setClosingId(null)
       setCloseNote('')
       onToast('警示已闭环关闭')
-      load()
+      await load()
+      onChanged?.()
     } catch (e: any) {
       onToast(e.message)
     }
@@ -115,7 +117,8 @@ export const AlertsCenterView: React.FC<{
     try {
       await api.updateMilestone(orderId, 'artwork', { action: 'approve' })
       onToast('已确认工艺单发送工厂，警示已自动闭环')
-      load()
+      await load()
+      onChanged?.()
     } catch (e: any) {
       onToast(e.message)
     }
@@ -125,7 +128,8 @@ export const AlertsCenterView: React.FC<{
     try {
       await api.recalculateMilestones(orderId, true)
       onToast('已按最新基准交期重算未完成节点并闭环 ETD 变更提醒')
-      load()
+      await load()
+      onChanged?.()
     } catch (e: any) {
       onToast(e.message)
     }
