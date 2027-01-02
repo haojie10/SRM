@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+*.local
+
+# Environment, Secrets & Local Company Overrides
+.env
+.env.*
+!.env.example
+!backend/.env.example
+backend/roster.local.json
+deploy/nginx-host.local.conf
+frontend/public/brand/logo.local.*
+
+# Local runtime DB & uploads
+backend/data/*.db
+backend/data/*.sqlite*
+backend/uploads/
+
+# Local business spreadsheets, PDFs & Office lock files
+*.xlsx
+*.xls
+*.pdf
+~$*
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,114 @@
+[
+  {
+    "username": "admin",
+    "full_name": "管理员",
+    "role": "admin",
+    "department": "ALL",
+    "title": "总经理",
+    "employee_no": "E001"
+  },
+  {
+    "username": "ops_admin",
+    "full_name": "管理主管",
+    "role": "admin",
+    "department": "ALL",
+    "title": "运营经理",
+    "employee_no": "E002"
+  },
+  {
+    "username": "supply_mgr",
+    "full_name": "供管经理",
+    "role": "supply_manager",
+    "department": "ALL",
+    "title": "供应主管",
+    "employee_no": "E003"
+  },
+  {
+    "username": "merchandiser_a",
+    "full_name": "跟单主管",
+    "role": "merchandiser",
+    "department": "ALL",
+    "title": "跟单主管",
+    "employee_no": "E004"
+  },
+  {
+    "username": "merchandiser_b",
+    "full_name": "跟单专员",
+    "role": "merchandiser",
+    "department": "ALL",
+    "title": "供应专员",
+    "employee_no": "E005"
+  },
+  {
+    "username": "qa_lead",
+    "full_name": "品质工程师",
+    "role": "qa",
+    "department": "ALL",
+    "title": "品质工程师",
+    "employee_no": "E006"
+  },
+  {
+    "username": "finance_bp",
+    "full_name": "财务BP",
+    "role": "finance",
+    "department": "ALL",
+    "title": "经营BP",
+    "employee_no": "E007"
+  },
+  {
+    "username": "finance_cfo",
+    "full_name": "财务总监",
+    "role": "finance",
+    "department": "ALL",
+    "title": "CFO",
+    "employee_no": "E008"
+  },
+  {
+    "username": "sales_71_a",
+    "full_name": "71司业务A",
+    "role": "sales",
+    "department": "71司",
+    "title": "业务经理",
+    "employee_no": "E011"
+  },
+  {
+    "username": "sales_71_b",
+    "full_name": "71司业务B",
+    "role": "sales",
+    "department": "71司",
+    "title": "业务专员",
+    "employee_no": "E012"
+  },
+  {
+    "username": "sales_73_a",
+    "full_name": "73司业务A",
+    "role": "sales",
+    "department": "73司",
+    "title": "分司经理",
+    "employee_no": "E013"
+  },
+  {
+    "username": "sales_76_a",
+    "full_name": "76司业务A",
+    "role": "sales",
+    "department": "76司",
+    "title": "分司经理",
+    "employee_no": "E014"
+  },
+  {
+    "username": "sales_79_a",
+    "full_name": "79司业务A",
+    "role": "sales",
+    "department": "79司",
+    "title": "分司经理",
+    "employee_no": "E015"
+  },
+  {
+    "username": "sales_80_a",
+    "full_name": "80司业务A",
+    "role": "sales",
+    "department": "80司",
+    "title": "分司经理",
+    "employee_no": "E016"
+  }
+]

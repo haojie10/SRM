@@ -1,0 +1,56 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: srm-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: srm_db
+      POSTGRES_USER: srm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ChangeMeSRM2026!}
+      TZ: Asia/Shanghai
+    volumes:
+      - srm_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U srm -d srm_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build: ./backend
+    container_name: srm-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      APP_NAME: ${APP_NAME:-SRM 订单协同系统}
+      DATABASE_URL: postgresql://srm:${POSTGRES_PASSWORD:-ChangeMeSRM2026!}@postgres:5432/srm_db
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-replace-with-strong-random-secret-key}
+      INITIAL_USER_PASSWORD: ${INITIAL_USER_PASSWORD:-ChangeMe123!}
+      COS_SECRET_ID: ${COS_SECRET_ID:-}
+      COS_SECRET_KEY: ${COS_SECRET_KEY:-}
+      COS_REGION: ${COS_REGION:-ap-shanghai}
+      COS_BUCKET: ${COS_BUCKET:-}
+      COS_CDN_DOMAIN: ${COS_CDN_DOMAIN:-}
+      WECOM_WEBHOOK_URL: ${WECOM_WEBHOOK_URL:-}
+      SEED_DEMO_ORDERS: ${SEED_DEMO_ORDERS:-false}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
+    volumes:
+      - srm_uploads:/app/uploads
+      # 如在服务器放置了私有花名册，可取消下一行注释以挂载：
+      # - ./backend/roster.local.json:/app/roster.local.json:ro
+
+  frontend:
+    build: ./frontend
+    container_name: srm-web
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      # 仅绑定本机 127.0.0.1:8088，交由宿主机 Nginx 反代提供 HTTPS
+      - "127.0.0.1:8088:80"
+
+volumes:
+  srm_pgdata:
+  srm_uploads:
