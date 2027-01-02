@@ -52,17 +52,30 @@ from seed import (
 )
 from services.alert_engine import (
     DEFAULT_STAGES,
+    ROLE_SHORT_LABELS,
+    STAGE_WORKFLOW,
     build_daily_anomaly_markdown,
     build_milestones_for_order,
+    compute_initial_holder_role,
     compute_milestone_traffic_light,
     get_base_delivery_date,
     get_default_owner_name,
+    get_stage_workflow,
     handle_delivery_date_change,
     push_wecom_daily_report,
     recalculate_planned_dates,
     recalculate_single_milestone,
     refresh_order_alerts,
-    sync_artwork_send_alerts,
+    resolve_role_person_name,
+    sync_handoff_alerts,
+    sync_milestone_holder,
+)
+from services.payment_engine import (
+    FACTORY_PAYMENT_STATUS_LABELS,
+    FACTORY_PAYMENT_TYPE_LABELS,
+    calculate_monthly_schedule,
+    compute_factory_payment_light,
+    infer_payment_type_and_days,
 )
 from services.cos_storage import save_image_bytes
 from services.pdf_parser import parse_changxiang_contract_pdf
@@ -162,7 +175,7 @@ def _migrate_finance_stage_ownership(db: Session) -> None:
 
 
 def _migrate_quality_path_columns(db: Session) -> None:
-    """平滑迁移：为已有数据库补充合同行次、品质路径列与跟单工厂付款台账列"""
+    """平滑迁移：为已有数据库补充合同行次、品质路径列、全角色接力字段、双处留痕字段与供方付款规则列"""
     inspector = inspect(engine)
     if "order_items" not in inspector.get_table_names():
         return
@@ -170,12 +183,30 @@ def _migrate_quality_path_columns(db: Session) -> None:
     alter_stmts = []
     if "line_no" not in cols:
         alter_stmts.append("ALTER TABLE order_items ADD COLUMN line_no INTEGER NOT NULL DEFAULT 1")
+    if "initial_etd" not in cols:
+        alter_stmts.append("ALTER TABLE order_items ADD COLUMN initial_etd DATE")
+    if "etd_change_count" not in cols:
+        alter_stmts.append("ALTER TABLE order_items ADD COLUMN etd_change_count INTEGER NOT NULL DEFAULT 0")
     if "artwork_path" not in cols:
         alter_stmts.append("ALTER TABLE order_items ADD COLUMN artwork_path VARCHAR(500) DEFAULT ''")
     if "pre_sample_path" not in cols:
         alter_stmts.append("ALTER TABLE order_items ADD COLUMN pre_sample_path VARCHAR(500) DEFAULT ''")
     if "lab_test_report_path" not in cols:
         alter_stmts.append("ALTER TABLE order_items ADD COLUMN lab_test_report_path VARCHAR(500) DEFAULT ''")
+    if "factory_payment_type" not in cols:
+        alter_stmts.append("ALTER TABLE order_items ADD COLUMN factory_payment_type VARCHAR(24) DEFAULT 'cod'")
+    if "factory_payment_credit_days" not in cols:
+        alter_stmts.append("ALTER TABLE order_items ADD COLUMN factory_payment_credit_days INTEGER")
+    if "warehouse_in_date" not in cols:
+        alter_stmts.append("ALTER TABLE order_items ADD COLUMN warehouse_in_date DATE")
+    if "factory_payment_due_date" not in cols:
+        alter_stmts.append("ALTER TABLE order_items ADD COLUMN factory_payment_due_date DATE")
+    if "factory_deposit_paid" not in cols:
+        alter_stmts.append("ALTER TABLE order_items ADD COLUMN factory_deposit_paid BOOLEAN NOT NULL DEFAULT FALSE")
+    if "factory_deposit_date" not in cols:
+        alter_stmts.append("ALTER TABLE order_items ADD COLUMN factory_deposit_date DATE")
+    if "factory_deposit_amount" not in cols:
+        alter_stmts.append("ALTER TABLE order_items ADD COLUMN factory_deposit_amount FLOAT")
     if "factory_payment_status" not in cols:
         alter_stmts.append("ALTER TABLE order_items ADD COLUMN factory_payment_status VARCHAR(24) DEFAULT 'unscheduled'")
     if "factory_payment_planned_date" not in cols:
@@ -184,128 +215,160 @@ def _migrate_quality_path_columns(db: Session) -> None:
         alter_stmts.append("ALTER TABLE order_items ADD COLUMN factory_payment_date DATE")
     if "factory_payment_note" not in cols:
         alter_stmts.append("ALTER TABLE order_items ADD COLUMN factory_payment_note TEXT DEFAULT ''")
+    if "factory_payment_archived" not in cols:
+        alter_stmts.append("ALTER TABLE order_items ADD COLUMN factory_payment_archived BOOLEAN NOT NULL DEFAULT FALSE")
     for stmt in alter_stmts:
         db.execute(text(stmt))
+
     if "order_milestones" in inspector.get_table_names():
         ms_cols = {c["name"] for c in inspector.get_columns("order_milestones")}
-        if "is_manual_date" not in ms_cols:
-            db.execute(text("ALTER TABLE order_milestones ADD COLUMN is_manual_date BOOLEAN NOT NULL DEFAULT FALSE"))
-            alter_stmts.append("order_milestones.is_manual_date")
+        ms_alters = [
+            ("is_manual_date", "ALTER TABLE order_milestones ADD COLUMN is_manual_date BOOLEAN NOT NULL DEFAULT FALSE"),
+            ("holder_role", "ALTER TABLE order_milestones ADD COLUMN holder_role VARCHAR(32) DEFAULT ''"),
+            ("holder_name", "ALTER TABLE order_milestones ADD COLUMN holder_name VARCHAR(64) DEFAULT ''"),
+            ("submitted_at", "ALTER TABLE order_milestones ADD COLUMN submitted_at DATETIME"),
+            ("reject_count", "ALTER TABLE order_milestones ADD COLUMN reject_count INTEGER NOT NULL DEFAULT 0"),
+            ("revision_count", "ALTER TABLE order_milestones ADD COLUMN revision_count INTEGER NOT NULL DEFAULT 0"),
+            ("last_reject_reason", "ALTER TABLE order_milestones ADD COLUMN last_reject_reason TEXT DEFAULT ''"),
+        ]
+        for cname, stmt in ms_alters:
+            if cname not in ms_cols:
+                db.execute(text(stmt))
+                alter_stmts.append(f"order_milestones.{cname}")
+
+    if "audit_logs" in inspector.get_table_names():
+        al_cols = {c["name"] for c in inspector.get_columns("audit_logs")}
+        if "stage_key" not in al_cols:
+            db.execute(text("ALTER TABLE audit_logs ADD COLUMN stage_key VARCHAR(48) DEFAULT ''"))
+            alter_stmts.append("audit_logs.stage_key")
+
     if alter_stmts:
         db.commit()
 
 
-def _migrate_artwork_two_step(db: Session) -> None:
-    """平滑迁移：将旧版单步「工艺单确认(artwork_confirm)」拆分为「工艺单提供(业务)+路径」与「工艺单发工厂(跟单)」两步"""
+def _migrate_v2_ten_stage_handoff(db: Session) -> None:
+    """平滑迁移至 10 节点全角色接力模型：
+    1. 将旧版「工艺单提供 + 工艺单发工厂」（或 artwork_confirm）合并为单一「工艺单(artwork)」节点；
+    2. 清理模板和订单中冗余的「货款结算(payment)」节点；
+    3. 补齐所有节点的 holder_role/holder_name 与订单的 initial_etd / factory_payment_type。
+    """
     changed = False
 
-    # 1. 迁移客户模板 stages_config
+    # 1. 迁移客户模板
     for tpl in db.query(CustomerTemplate).all():
         cfg = list(tpl.stages_config or [])
-        keys = {st.get("key") for st in cfg}
-        if "artwork_confirm" in keys and "artwork_provide" not in keys:
+        keys = [st.get("key") for st in cfg]
+        needs_tpl_mig = (
+            "artwork_provide" in keys
+            or "artwork_send_factory" in keys
+            or "artwork_confirm" in keys
+            or "payment" in keys
+        )
+        if needs_tpl_mig:
             new_cfg = []
+            artwork_added = False
             for st in cfg:
-                if st.get("key") == "artwork_confirm":
-                    offset = int(st.get("offset_days", -40))
-                    enabled = bool(st.get("enabled", True))
-                    anchor = st.get("anchor", "etd")
-                    new_cfg.append({
-                        "key": "artwork_provide",
-                        "name": "工艺单提供",
-                        "enabled": enabled,
-                        "anchor": anchor,
-                        "offset_days": offset,
-                        "owner_role": "sales",
-                        "owner_default": "对应业务",
-                        "sort_order": 2,
-                    })
-                    new_cfg.append({
-                        "key": "artwork_send_factory",
-                        "name": "工艺单发工厂",
-                        "enabled": enabled,
-                        "anchor": anchor,
-                        "offset_days": offset + 1,
-                        "owner_role": "merchandiser",
-                        "owner_default": st.get("owner_default") or get_default_owner_name(db, "merchandiser"),
-                        "sort_order": 3,
-                    })
-                else:
-                    new_cfg.append(dict(st))
+                k = st.get("key")
+                if k == "payment":
+                    continue
+                if k in ("artwork_provide", "artwork_send_factory", "artwork_confirm"):
+                    if not artwork_added:
+                        new_cfg.append({
+                            "key": "artwork",
+                            "name": "工艺单",
+                            "enabled": bool(st.get("enabled", True)),
+                            "anchor": st.get("anchor", "etd"),
+                            "offset_days": int(st.get("offset_days", -40)),
+                            "owner_role": "merchandiser",
+                            "owner_default": "",
+                            "sort_order": 2,
+                        })
+                        artwork_added = True
+                    continue
+                item = dict(st)
+                if k == "pre_sample":
+                    item["name"] = "产前样"
+                elif k == "bulk_sample":
+                    item["name"] = "大货样"
+                new_cfg.append(item)
             for idx, item in enumerate(new_cfg, start=1):
                 item["sort_order"] = idx
             tpl.stages_config = new_cfg
             changed = True
 
-    # 2. 迁移已有订单的旧节点
-    legacy_ms_list = db.query(OrderMilestone).filter(OrderMilestone.stage_key == "artwork_confirm").all()
-    affected_order_ids: set[int] = set()
-    for old_ms in legacy_ms_list:
-        order = old_ms.order_item
-        if not order:
-            continue
-        existing_keys = {m.stage_key for m in order.milestones}
-        if "artwork_provide" not in existing_keys:
-            provide_ms = OrderMilestone(
+    # 2. 迁移订单节点与订单级字段
+    orders = db.query(OrderItem).options(joinedload(OrderItem.milestones)).all()
+    for order in orders:
+        if order.etd and not order.initial_etd:
+            order.initial_etd = order.etd
+            changed = True
+        if not order.factory_payment_type or (order.factory_payment_type == "cod" and order.payment_term and ("月结" in order.payment_term or "定金" in order.payment_term or "订金" in order.payment_term)):
+            ptype, cdays = infer_payment_type_and_days(order.payment_term or "")
+            order.factory_payment_type = ptype
+            if cdays and not order.factory_payment_credit_days:
+                order.factory_payment_credit_days = cdays
+            changed = True
+
+        ms_by_key = {m.stage_key: m for m in order.milestones}
+        # 删除冗余 payment 节点
+        if "payment" in ms_by_key:
+            db.delete(ms_by_key["payment"])
+            changed = True
+
+        # 合并旧工艺单节点 -> artwork
+        if "artwork" not in ms_by_key and (
+            "artwork_provide" in ms_by_key or "artwork_send_factory" in ms_by_key or "artwork_confirm" in ms_by_key
+        ):
+            p_ms = ms_by_key.get("artwork_provide") or ms_by_key.get("artwork_confirm")
+            s_ms = ms_by_key.get("artwork_send_factory")
+            if s_ms and s_ms.status == "done":
+                st = "done"
+                actual_dt = s_ms.actual_date or (p_ms.actual_date if p_ms else None)
+                sub_at = s_ms.updated_at
+            elif p_ms and p_ms.status == "done":
+                st = "in_review"
+                actual_dt = None
+                sub_at = p_ms.updated_at or datetime.utcnow()
+            else:
+                st = "pending"
+                actual_dt = None
+                sub_at = None
+            new_aw = OrderMilestone(
                 order_item_id=order.id,
-                stage_key="artwork_provide",
-                stage_name="工艺单提供",
+                stage_key="artwork",
+                stage_name="工艺单",
                 sort_order=2,
-                owner_role="sales",
-                owner_name=order.sales_owner or f"{order.department}业务",
-                planned_date=old_ms.planned_date,
-                actual_date=old_ms.actual_date,
-                status=old_ms.status,
-                note=old_ms.note,
-                updated_by=old_ms.updated_by,
-                updated_at=old_ms.updated_at,
-            )
-            db.add(provide_ms)
-        if "artwork_send_factory" not in existing_keys:
-            send_planned = (
-                old_ms.actual_date + timedelta(days=1)
-                if old_ms.status == "done" and old_ms.actual_date
-                else (old_ms.planned_date + timedelta(days=1) if old_ms.planned_date else None)
-            )
-            send_ms = OrderMilestone(
-                order_item_id=order.id,
-                stage_key="artwork_send_factory",
-                stage_name="工艺单发工厂",
-                sort_order=3,
                 owner_role="merchandiser",
-                owner_name=order.merchandiser_name or get_default_owner_name(db, "merchandiser"),
-                planned_date=send_planned,
-                actual_date=old_ms.actual_date if old_ms.status == "done" else None,
-                status=old_ms.status,
-                note=old_ms.note,
-                updated_by=old_ms.updated_by,
-                updated_at=old_ms.updated_at,
+                owner_name=resolve_role_person_name(db, order, "merchandiser"),
+                planned_date=(p_ms.planned_date if p_ms else (s_ms.planned_date if s_ms else None)),
+                is_manual_date=bool(p_ms.is_manual_date) if p_ms else False,
+                actual_date=actual_dt,
+                submitted_at=sub_at,
+                status=st,
+                note=(s_ms.note if s_ms and s_ms.note else (p_ms.note if p_ms else "")),
+                updated_by=(s_ms.updated_by if s_ms and s_ms.updated_by else (p_ms.updated_by if p_ms else "")),
+                updated_at=(s_ms.updated_at if s_ms else (p_ms.updated_at if p_ms else datetime.utcnow())),
             )
-            db.add(send_ms)
-        # 顺延后续节点排序
+            sync_milestone_holder(db, order, new_aw)
+            db.add(new_aw)
+            for old_k in ("artwork_provide", "artwork_send_factory", "artwork_confirm"):
+                if old_k in ms_by_key:
+                    db.delete(ms_by_key[old_k])
+            changed = True
+
+        # 补齐当前持球人
         for m in order.milestones:
-            if m.id != old_ms.id and m.sort_order >= 3:
-                m.sort_order += 1
-        db.delete(old_ms)
-        affected_order_ids.add(order.id)
-        changed = True
+            if m.stage_key in ("artwork_provide", "artwork_send_factory", "artwork_confirm", "payment"):
+                continue
+            expected_role = compute_initial_holder_role(m.stage_key, m.status)
+            if m.holder_role != expected_role or (expected_role and not m.holder_name):
+                sync_milestone_holder(db, order, m)
+                changed = True
 
     if changed:
         db.flush()
-        for oid in affected_order_ids:
-            o = db.query(OrderItem).filter(OrderItem.id == oid).first()
-            if o:
-                # 关闭挂在旧 stage_key 上的过期警示并重算
-                for a in db.query(OrderAlert).filter(
-                    OrderAlert.order_item_id == oid,
-                    OrderAlert.stage_key == "artwork_confirm",
-                    OrderAlert.status == "open",
-                ).all():
-                    a.status = "closed"
-                    a.close_note = "节点升级为两步工艺单流程"
-                    a.closed_by = "系统迁移"
-                    a.closed_at = datetime.utcnow()
-                refresh_order_alerts(db, o)
+        for o in db.query(OrderItem).filter(OrderItem.is_archived == False).all():
+            refresh_order_alerts(db, o)
         db.commit()
 
 
@@ -316,7 +379,7 @@ def on_startup():
         _migrate_quality_path_columns(db)
         seed_initial_data(db)
         _migrate_finance_stage_ownership(db)
-        _migrate_artwork_two_step(db)
+        _migrate_v2_ten_stage_handoff(db)
     finally:
         db.close()
     t = threading.Thread(target=_daily_report_scheduler, daemon=True)
@@ -398,12 +461,207 @@ def _serialize_user(u: User, include_token: bool = False) -> dict:
     return d
 
 
+def _role_can_act(user: User, target_role: str) -> bool:
+    """判断当前用户是否可以代表 target_role 执行接力动作"""
+    if user.role == "admin":
+        return True
+    if user.role == target_role:
+        return True
+    if user.role == "supply_manager" and target_role in ("merchandiser", "sales"):
+        return True
+    return False
+
+
+def _can_edit_milestone_planned_date(ms: OrderMilestone, user: User) -> bool:
+    if ms.status in ("done", "na"):
+        return False
+    if user.role in ("admin", "supply_manager"):
+        return True
+    wf = get_stage_workflow(ms.stage_key)
+    kind = wf["kind"]
+    if kind == "handoff":
+        return user.role in (wf["submitter_role"], wf["closer_role"])
+    if kind == "qa_coop":
+        return user.role == "qa"
+    return user.role == wf["closer_role"]
+
+
+def _get_milestone_available_actions(ms: OrderMilestone, order: OrderItem, user: User) -> list[dict]:
+    """根据节点类型、当前状态与用户角色计算可执行按钮清单"""
+    wf = get_stage_workflow(ms.stage_key)
+    kind = wf["kind"]
+    actions: list[dict] = []
+
+    if ms.status == "done":
+        closer = wf["closer_role"]
+        if ms.stage_key == "artwork" and _role_can_act(user, "sales"):
+            actions.append({
+                "action": "revise_artwork",
+                "label": "更新新版工艺单·重发工厂",
+                "style": "warning",
+                "requires_reason": True,
+                "requires_path": "artwork_path",
+            })
+        if _role_can_act(user, closer):
+            actions.append({
+                "action": "reopen",
+                "label": "重开更正",
+                "style": "neutral",
+                "requires_reason": True,
+                "requires_path": None,
+            })
+        return actions
+
+    if ms.status == "na":
+        if _role_can_act(user, wf["closer_role"]):
+            actions.append({
+                "action": "reopen",
+                "label": "重新启用此节点",
+                "style": "neutral",
+                "requires_reason": True,
+                "requires_path": None,
+            })
+        return actions
+
+    if kind == "handoff":
+        submitter = wf["submitter_role"]
+        closer = wf["closer_role"]
+        if ms.status in ("pending", "rejected"):
+            if _role_can_act(user, submitter):
+                actions.append({
+                    "action": "submit",
+                    "label": wf["resubmit_label"] if ms.status == "rejected" else wf["submit_label"],
+                    "style": "primary",
+                    "requires_reason": False,
+                    "requires_path": wf.get("submit_path_field"),
+                })
+        elif ms.status == "in_review":
+            if _role_can_act(user, closer):
+                actions.append({
+                    "action": "approve",
+                    "label": wf["close_label"],
+                    "style": "success",
+                    "requires_reason": False,
+                    "requires_path": wf.get("close_path_field"),
+                })
+                actions.append({
+                    "action": "reject",
+                    "label": wf["reject_label"],
+                    "style": "danger",
+                    "requires_reason": True,
+                    "requires_path": None,
+                })
+        return actions
+
+    if kind == "qa_coop":
+        partner = wf["partner_role"]
+        closer = wf["closer_role"]  # qa
+        if ms.status == "pending":
+            if _role_can_act(user, closer):
+                actions.append({
+                    "action": "push",
+                    "label": wf["push_label"],
+                    "style": "primary",
+                    "requires_reason": False,
+                    "requires_path": None,
+                })
+                actions.append({
+                    "action": "approve",
+                    "label": wf["close_label"],
+                    "style": "success",
+                    "requires_reason": False,
+                    "requires_path": wf.get("close_path_field"),
+                })
+                actions.append({
+                    "action": "mark_na",
+                    "label": "无需此项",
+                    "style": "neutral",
+                    "requires_reason": False,
+                    "requires_path": None,
+                })
+        elif ms.status in ("waiting_partner", "rejected"):
+            if _role_can_act(user, partner):
+                actions.append({
+                    "action": "submit",
+                    "label": wf["resubmit_label"] if ms.status == "rejected" else wf["submit_label"],
+                    "style": "primary",
+                    "requires_reason": False,
+                    "requires_path": None,
+                })
+            if _role_can_act(user, closer):
+                actions.append({
+                    "action": "approve",
+                    "label": wf["close_label"],
+                    "style": "success",
+                    "requires_reason": False,
+                    "requires_path": wf.get("close_path_field"),
+                })
+                actions.append({
+                    "action": "mark_na",
+                    "label": "无需此项",
+                    "style": "neutral",
+                    "requires_reason": False,
+                    "requires_path": None,
+                })
+        elif ms.status == "in_review":
+            if _role_can_act(user, closer):
+                actions.append({
+                    "action": "approve",
+                    "label": wf["close_label"],
+                    "style": "success",
+                    "requires_reason": False,
+                    "requires_path": wf.get("close_path_field"),
+                })
+                actions.append({
+                    "action": "reject",
+                    "label": wf["reject_label"],
+                    "style": "danger",
+                    "requires_reason": True,
+                    "requires_path": None,
+                })
+        return actions
+
+    # solo（物料齐套 / 大货上线 / 工厂完货）
+    closer = wf["closer_role"]
+    if _role_can_act(user, closer):
+        actions.append({
+            "action": "approve",
+            "label": wf["close_label"],
+            "style": "success",
+            "requires_reason": False,
+            "requires_path": None,
+        })
+        if ms.status != "issue":
+            actions.append({
+                "action": "mark_issue",
+                "label": "标记异常",
+                "style": "danger",
+                "requires_reason": True,
+                "requires_path": None,
+            })
+        actions.append({
+            "action": "mark_na",
+            "label": "无需此项",
+            "style": "neutral",
+            "requires_reason": False,
+            "requires_path": None,
+        })
+    return actions
+
+
 def _serialize_milestone(
     ms: OrderMilestone,
     user: User,
-    all_milestones: Optional[list[OrderMilestone]] = None,
+    order: Optional[OrderItem] = None,
 ) -> dict:
-    tl = compute_milestone_traffic_light(ms, all_milestones=all_milestones)
+    tl = compute_milestone_traffic_light(ms, viewer_role=user.role)
+    actions = _get_milestone_available_actions(ms, order, user) if order is not None else []
+    can_edit_plan = _can_edit_milestone_planned_date(ms, user)
+    holder_role = ms.holder_role or compute_initial_holder_role(ms.stage_key, ms.status)
+    holder_name = ms.holder_name or (resolve_role_person_name(None, order, holder_role) if (order and holder_role) else "")
+    is_my_turn = (ms.status not in ("done", "na")) and bool(holder_role) and (
+        user.role == holder_role
+    )
     return {
         "id": ms.id,
         "stage_key": ms.stage_key,
@@ -411,23 +669,33 @@ def _serialize_milestone(
         "sort_order": ms.sort_order,
         "owner_role": ms.owner_role,
         "owner_name": ms.owner_name,
+        "holder_role": holder_role,
+        "holder_role_label": ROLE_SHORT_LABELS.get(holder_role, ""),
+        "holder_name": holder_name,
+        "is_my_turn": is_my_turn,
         "planned_date": ms.planned_date.isoformat() if ms.planned_date else None,
         "is_manual_date": bool(ms.is_manual_date),
         "actual_date": ms.actual_date.isoformat() if ms.actual_date else None,
+        "submitted_at": ms.submitted_at.isoformat() if ms.submitted_at else None,
         "status": ms.status,
+        "reject_count": int(ms.reject_count or 0),
+        "revision_count": int(ms.revision_count or 0),
+        "last_reject_reason": ms.last_reject_reason or "",
         "note": ms.note,
         "updated_by": ms.updated_by,
         "updated_at": ms.updated_at.isoformat() if ms.updated_at else None,
         "traffic_light": tl,
-        "can_edit": can_edit_milestone(user, ms.owner_role),
+        "available_actions": actions,
+        "can_edit_planned_date": can_edit_plan,
+        "can_edit": bool(actions) or can_edit_plan,
     }
 
 
 def _can_close_alert(alert: OrderAlert, user: Optional[User]) -> bool:
-    """未填 ETD 与待发工厂警示不可手动关闭（须完成对应业务/跟单操作后系统自动闭环）；其余仅责任人/对应角色/管理层/供管经理可关"""
+    """接力待办/退回/未填 ETD 警示不可手动绕过关闭（必须通过对应节点动作自动闭环）"""
     if user is None or alert.status != "open":
         return False
-    if alert.alert_type in ("etd_missing", "artwork_send_pending"):
+    if alert.alert_type in ("etd_missing", "artwork_send_pending", "handoff_pending", "milestone_rejected"):
         return False
     return (
         user.role in ("admin", "supply_manager")
@@ -477,15 +745,15 @@ def _serialize_staging(s: PendingStaging) -> dict:
     }
 
 
-# 主看板闭环核心节点（到财务确认「出运交单」为止，全部完成且无开放警示/预录即视为全部闭环可归档）
+# 主看板闭环核心 10 节点（到财务确认「出运交单」为止，全部完成且无开放警示/预录即视为全部闭环可归档）
 BOARD_CLOSURE_STAGE_KEYS = {
     "contract_sign",
-    "artwork_provide",
-    "artwork_send_factory",
+    "artwork",
     "pre_sample",
     "lab_test",
     "material_ready",
     "production_start",
+    "bulk_sample",
     "goods_ready",
     "inspection",
     "shipping_docs",
@@ -493,41 +761,15 @@ BOARD_CLOSURE_STAGE_KEYS = {
 
 
 def _get_closure_milestones(order: OrderItem) -> list[OrderMilestone]:
-    core = [m for m in order.milestones if m.stage_key in BOARD_CLOSURE_STAGE_KEYS and m.status != "na"]
+    # 大货样未由品质主动推送(pending)时不阻塞归档；一旦推送则必须闭环
+    core = [
+        m
+        for m in order.milestones
+        if m.stage_key in BOARD_CLOSURE_STAGE_KEYS
+        and m.status != "na"
+        and not (m.stage_key == "bulk_sample" and m.status == "pending")
+    ]
     return core if core else [m for m in order.milestones if m.status != "na"]
-
-
-FACTORY_PAYMENT_STATUS_LABELS = {
-    "unscheduled": "待排期",
-    "planned": "计划付款",
-    "paid": "已付款",
-}
-
-
-def _compute_factory_payment_light(order: OrderItem, today: Optional[date] = None) -> dict:
-    """计算跟单供应商付款台账的单元格色块灯态（仅在付款列和台账内高亮，不进入全局预警）"""
-    today = today or date.today()
-    status_val = order.factory_payment_status or "unscheduled"
-    if status_val == "paid":
-        dt = order.factory_payment_date
-        return {
-            "light": "green",
-            "label": f"已付 {dt.strftime('%m/%d')}" if dt else "已付款",
-            "days_diff": 0,
-        }
-    if status_val == "planned":
-        planned = order.factory_payment_planned_date
-        if not planned:
-            return {"light": "idle", "label": "计划待定", "days_diff": None}
-        delta = (planned - today).days
-        if delta < 0:
-            return {"light": "red", "label": f"逾期{-delta}天未付", "days_diff": delta}
-        if delta == 0:
-            return {"light": "yellow", "label": "今日应付", "days_diff": 0}
-        if delta <= 3:
-            return {"light": "yellow", "label": f"{delta}天后付", "days_diff": delta}
-        return {"light": "idle", "label": f"计划 {planned.strftime('%m/%d')}", "days_diff": delta}
-    return {"light": "gray", "label": "待排期", "days_diff": None}
 
 
 def _serialize_order(order: OrderItem, user: User, db: Session, include_logs: bool = False) -> dict:
@@ -572,6 +814,22 @@ def _serialize_order(order: OrderItem, user: User, db: Session, include_logs: bo
 
     is_qa = user.role == "qa"
     is_finance = user.role == "finance"
+    serialized_ms = [_serialize_milestone(m, user, order) for m in visible_milestones]
+    my_todo_stages = [m["stage_key"] for m in serialized_ms if m["is_my_turn"]]
+    extra_todo = 0
+    if user.role == "sales" and not order.etd:
+        extra_todo += 1
+    if user.role == "merchandiser":
+        if any(a.alert_type == "etd_changed_review" for a in all_open_alerts):
+            extra_todo += 1
+        if len(all_pending_stagings) > 0:
+            extra_todo += 1
+    my_todo_count = len(my_todo_stages) + extra_todo
+
+    fp_type = order.factory_payment_type or "cod"
+    schedule_rule_hint = ""
+    if fp_type in ("monthly", "deposit_balance") and order.warehouse_in_date and order.factory_payment_credit_days:
+        _, _, schedule_rule_hint = calculate_monthly_schedule(order.warehouse_in_date, order.factory_payment_credit_days)
 
     data: dict[str, Any] = {
         "id": order.id,
@@ -607,6 +865,8 @@ def _serialize_order(order: OrderItem, user: User, db: Session, include_logs: bo
         "port_of_loading": order.port_of_loading,
         "remarks": order.remarks,
         "etd": order.etd.isoformat() if order.etd else None,
+        "initial_etd": order.initial_etd.isoformat() if order.initial_etd else None,
+        "etd_change_count": int(order.etd_change_count or 0),
         "sales_delivery_date": order.sales_delivery_date.isoformat() if order.sales_delivery_date else None,
         "factory_delivery_date": order.factory_delivery_date.isoformat() if order.factory_delivery_date else None,
         "artwork_plan_date": order.artwork_plan_date.isoformat() if order.artwork_plan_date else None,
@@ -627,6 +887,14 @@ def _serialize_order(order: OrderItem, user: User, db: Session, include_logs: bo
         "shipment_no": "" if is_qa else order.shipment_no,
         "payment_date": None if is_qa else (order.payment_date.isoformat() if order.payment_date else None),
         "invoice_status": "" if is_qa else order.invoice_status,
+        "factory_payment_type": "cod" if is_qa else fp_type,
+        "factory_payment_type_label": "" if is_qa else FACTORY_PAYMENT_TYPE_LABELS.get(fp_type, "带款提货"),
+        "factory_payment_credit_days": None if is_qa else order.factory_payment_credit_days,
+        "warehouse_in_date": None if is_qa else (order.warehouse_in_date.isoformat() if order.warehouse_in_date else None),
+        "factory_payment_due_date": None if is_qa else (order.factory_payment_due_date.isoformat() if order.factory_payment_due_date else None),
+        "factory_deposit_paid": False if is_qa else bool(order.factory_deposit_paid),
+        "factory_deposit_date": None if is_qa else (order.factory_deposit_date.isoformat() if order.factory_deposit_date else None),
+        "factory_deposit_amount": None if (is_qa or not show_total) else order.factory_deposit_amount,
         "factory_payment_status": "unscheduled" if is_qa else (order.factory_payment_status or "unscheduled"),
         "factory_payment_planned_date": (
             None
@@ -637,10 +905,12 @@ def _serialize_order(order: OrderItem, user: User, db: Session, include_logs: bo
             None if is_qa else (order.factory_payment_date.isoformat() if order.factory_payment_date else None)
         ),
         "factory_payment_note": "" if is_qa else (order.factory_payment_note or ""),
+        "factory_payment_archived": False if is_qa else bool(order.factory_payment_archived),
+        "schedule_rule_hint": "" if is_qa else schedule_rule_hint,
         "factory_payment_light": (
-            {"light": "gray", "label": "—", "days_diff": None}
+            {"light": "gray", "label": "—", "sub_label": "", "days_diff": None}
             if is_qa
-            else _compute_factory_payment_light(order, today)
+            else compute_factory_payment_light(order, today)
         ),
         "can_edit_factory_payment": False if is_qa else can_edit_field(user, "factory_payment_status"),
         "is_archived": order.is_archived,
@@ -648,10 +918,12 @@ def _serialize_order(order: OrderItem, user: User, db: Session, include_logs: bo
         "can_archive": can_archive,
         "urgency_group": urgency_group,
         "progress_pct": progress_pct,
+        "my_todo_count": my_todo_count,
+        "my_todo_stages": my_todo_stages,
         "price_visible": show_unit or show_total,
         "unit_price": order.unit_price if show_unit else None,
         "total_amount": order.total_amount if show_total else None,
-        "milestones": [_serialize_milestone(m, user, order.milestones) for m in visible_milestones],
+        "milestones": serialized_ms,
         "open_alerts": [_serialize_alert(a, order, user) for a in open_alerts],
         "all_alerts": (
             [_serialize_alert(a, order, user) for a in order.alerts if is_alert_visible_for_user(user, a)]
@@ -668,23 +940,34 @@ def _serialize_order(order: OrderItem, user: User, db: Session, include_logs: bo
             "采购单价",
             "采购总价",
             "付款方式",
+            "付款方式类型",
+            "月结账期天数",
+            "进仓日期",
+            "账期到期日",
+            "定金已付",
+            "定金实付日",
+            "定金金额",
             "发票状态",
             "工厂付款状态",
             "计划付款日期",
             "实际付款日期",
             "工厂付款备注",
+            "付款归档状态",
             "合同回签",
             "出运交单",
             "货款结算",
         }
         fin_hidden_fields = {
+            "产前样",
             "产前样确认",
             "第三方检测",
+            "大货样",
             "大货样确认",
             "验货报告",
             "产前样路径",
             "第三方检测报告路径",
             "验货报告路径",
+            "工艺单",
             "工艺单提供",
             "工艺单发工厂",
             "工艺单路径",
@@ -692,7 +975,7 @@ def _serialize_order(order: OrderItem, user: User, db: Session, include_logs: bo
             "下合同前审核",
         }
         filtered_logs = []
-        for log in order.audit_logs[:80]:
+        for log in order.audit_logs[:120]:
             if is_qa and log.field_name in qa_hidden_fields:
                 continue
             if is_finance and log.field_name in fin_hidden_fields:
@@ -700,6 +983,7 @@ def _serialize_order(order: OrderItem, user: User, db: Session, include_logs: bo
             filtered_logs.append(
                 {
                     "id": log.id,
+                    "stage_key": log.stage_key or "",
                     "actor_name": log.actor_name,
                     "actor_role": log.actor_role,
                     "source": log.source,
@@ -775,7 +1059,7 @@ def list_orders(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    sync_artwork_send_alerts(db)
+    sync_handoff_alerts(db)
     query = (
         db.query(OrderItem)
         .options(
@@ -851,7 +1135,7 @@ def list_orders(
 
 @app.get("/api/orders/{order_id}")
 def get_order_detail(order_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    sync_artwork_send_alerts(db)
+    sync_handoff_alerts(db)
     order = (
         db.query(OrderItem)
         .options(
@@ -878,6 +1162,9 @@ def update_order(order_id: int, patch: dict[str, Any], user: User = Depends(get_
     if not can_access_department(user, order.department):
         raise HTTPException(status_code=403, detail="无权修改其他分司订单")
 
+    patch = dict(patch)
+    etd_change_reason = str(patch.pop("etd_change_reason", "") or "").strip()
+
     # 预先做字段级权限校验与品质路径闭环硬校验，避免部分落库
     for field in patch.keys():
         if not hasattr(order, field) or field in ("id", "created_at"):
@@ -886,6 +1173,15 @@ def update_order(order_id: int, patch: dict[str, Any], user: User = Depends(get_
             raise HTTPException(
                 status_code=403,
                 detail=f"角色「{ROLE_LABELS.get(user.role)}」无权修改字段「{FIELD_LABELS.get(field, field)}」",
+            )
+
+    # 已有 ETD 二次修改时强制填写变更原因（首次补填 ETD 无需原因）
+    if "etd" in patch:
+        incoming_etd = _parse_iso_date(patch.get("etd"))
+        if order.etd is not None and incoming_etd != order.etd and not etd_change_reason:
+            raise HTTPException(
+                status_code=400,
+                detail="修改已有外销 ETD 时必须填写「变更原因」（如：客户要求提前/船期推迟）",
             )
 
     effective_paths = {
@@ -929,20 +1225,76 @@ def update_order(order_id: int, patch: dict[str, Any], user: User = Depends(get_
                 detail=f"取消特采闭环前必须先填写：{'、'.join(missing)}",
             )
 
-    # 跟单工厂付款台账状态与日期一致性校验（不阻塞归档、不触发全局预警）
-    if any(
-        k in patch
-        for k in (
-            "factory_payment_status",
-            "factory_payment_planned_date",
-            "factory_payment_date",
-            "factory_payment_note",
-        )
-    ):
-        patch = dict(patch)
+    # 跟单工厂付款台账（带款提货 / 月结自动推算排款日 / 定金+尾款 / 付完归档）
+    FP_KEYS = (
+        "factory_payment_type",
+        "factory_payment_credit_days",
+        "warehouse_in_date",
+        "factory_payment_due_date",
+        "factory_deposit_paid",
+        "factory_deposit_date",
+        "factory_deposit_amount",
+        "factory_payment_status",
+        "factory_payment_planned_date",
+        "factory_payment_date",
+        "factory_payment_note",
+        "factory_payment_archived",
+    )
+    if any(k in patch for k in FP_KEYS):
+        incoming_fp_type = patch.get("factory_payment_type")
+        if incoming_fp_type is not None and incoming_fp_type not in FACTORY_PAYMENT_TYPE_LABELS:
+            raise HTTPException(status_code=400, detail="无效的付款类型（仅支持带款提货/月结/定金+尾款）")
+        effective_fp_type = incoming_fp_type or (order.factory_payment_type or "cod")
+
         incoming_fp_status = patch.get("factory_payment_status")
         if incoming_fp_status is not None and incoming_fp_status not in FACTORY_PAYMENT_STATUS_LABELS:
             raise HTTPException(status_code=400, detail="无效的工厂付款状态（仅支持待排期/计划付款/已付款）")
+
+        effective_credit_days = (
+            (int(patch["factory_payment_credit_days"]) if str(patch["factory_payment_credit_days"] or "").strip() != "" else None)
+            if "factory_payment_credit_days" in patch
+            else order.factory_payment_credit_days
+        )
+        if effective_fp_type == "monthly" and not effective_credit_days:
+            effective_credit_days = 30
+            patch["factory_payment_credit_days"] = 30
+        elif effective_fp_type == "cod":
+            effective_credit_days = None
+            if "factory_payment_type" in patch:
+                patch["factory_payment_credit_days"] = None
+
+        effective_wh_date = (
+            _parse_iso_date(patch["warehouse_in_date"])
+            if "warehouse_in_date" in patch
+            else order.warehouse_in_date
+        )
+
+        # 月结自动排款计算：进仓日 + 账期天数 -> 上半月到期当月月底付，下半月到期下月15日付
+        if (
+            effective_fp_type in ("monthly", "deposit_balance")
+            and effective_credit_days
+            and effective_wh_date
+            and any(k in patch for k in ("warehouse_in_date", "factory_payment_credit_days", "factory_payment_type"))
+        ):
+            calc_due, calc_planned, _ = calculate_monthly_schedule(effective_wh_date, effective_credit_days)
+            patch["factory_payment_due_date"] = calc_due.isoformat()
+            # 仅当用户未手改计划付款日时，自动填入公式推算的排款日
+            user_override_planned = (
+                "factory_payment_planned_date" in patch
+                and _parse_iso_date(patch["factory_payment_planned_date"]) is not None
+                and _parse_iso_date(patch["factory_payment_planned_date"]) != order.factory_payment_planned_date
+            )
+            if not user_override_planned:
+                patch["factory_payment_planned_date"] = calc_planned.isoformat()
+            if (incoming_fp_status or order.factory_payment_status or "unscheduled") == "unscheduled":
+                patch["factory_payment_status"] = "planned"
+                incoming_fp_status = "planned"
+
+        # 定金确认：标记定金已付时强制记录系统当天日期
+        if patch.get("factory_deposit_paid") is True and not order.factory_deposit_paid:
+            patch["factory_deposit_date"] = date.today().isoformat()
+        elif patch.get("factory_deposit_paid") is False:
+            patch["factory_deposit_date"] = None
 
         effective_fp_status = incoming_fp_status or (order.factory_payment_status or "unscheduled")
         incoming_planned = (
@@ -950,29 +1302,34 @@ def update_order(order_id: int, patch: dict[str, Any], user: User = Depends(get_
             if "factory_payment_planned_date" in patch
             else order.factory_payment_planned_date
         )
-        incoming_paid = (
-            _parse_iso_date(patch["factory_payment_date"])
-            if "factory_payment_date" in patch
-            else order.factory_payment_date
-        )
 
-        # 仅填计划付款日期且原状态为待排期时，自动切换为「计划付款」
         if incoming_fp_status is None and incoming_planned and effective_fp_status == "unscheduled":
             effective_fp_status = "planned"
             patch["factory_payment_status"] = "planned"
 
         if effective_fp_status == "planned" and not incoming_planned:
-            raise HTTPException(status_code=400, detail="标记为「计划付款」时，必须选择计划付款日期")
-        if effective_fp_status == "paid" and not incoming_paid:
-            patch["factory_payment_date"] = date.today().isoformat()
+            raise HTTPException(status_code=400, detail="标记为「计划付款」时，必须选择计划付款日期（月结可填进仓日自动推算）")
+
+        # 严格规则：完成付款时间必须以点按钮时的系统日期为准，不允许手工倒填
+        if effective_fp_status == "paid":
+            if order.factory_payment_status != "paid" or not order.factory_payment_date:
+                patch["factory_payment_date"] = date.today().isoformat()
+            else:
+                patch.pop("factory_payment_date", None)
         if effective_fp_status == "unscheduled":
             if "factory_payment_planned_date" not in patch:
                 patch["factory_payment_planned_date"] = None
-            if "factory_payment_date" not in patch:
-                patch["factory_payment_date"] = None
+            patch["factory_payment_date"] = None
+            patch["factory_payment_archived"] = False
 
-    INT_FIELDS = {"order_qty", "pcs_per_ctn", "shipping_sample_qty"}
-    FLOAT_FIELDS = {"cartons", "unit_gw", "total_gw", "unit_cbm", "total_cbm", "unit_price", "total_amount"}
+        if patch.get("factory_payment_archived") is True and effective_fp_status != "paid":
+            raise HTTPException(status_code=400, detail="仅「已付款」的供应商付款记录才允许归档")
+
+    INT_FIELDS = {"order_qty", "pcs_per_ctn", "shipping_sample_qty", "factory_payment_credit_days"}
+    FLOAT_FIELDS = {
+        "cartons", "unit_gw", "total_gw", "unit_cbm", "total_cbm",
+        "unit_price", "total_amount", "factory_deposit_amount",
+    }
 
     delivery_changed = False
     packing_changed = False
@@ -1008,6 +1365,11 @@ def update_order(order_id: int, patch: dict[str, Any], user: User = Depends(get_
             setattr(order, field, new_parsed)
             if field in ("etd", "factory_delivery_date"):
                 delivery_changed = True
+                if field == "etd":
+                    if old_raw is None and new_parsed is not None and order.initial_etd is None:
+                        order.initial_etd = new_parsed
+                    elif old_raw is not None and new_parsed != old_raw:
+                        order.etd_change_count = int(order.etd_change_count or 0) + 1
             if field in ("cartons", "total_gw", "total_cbm"):
                 packing_changed = True
             # 若品质填入了合格验货报告路径，同步把 inspection 节点标记为完成
@@ -1018,24 +1380,40 @@ def update_order(order_id: int, patch: dict[str, Any], user: User = Depends(get_
                         ms_ins.status = "done"
                         ms_ins.actual_date = date.today()
                         ms_ins.updated_by = user.full_name
+                        sync_milestone_holder(db, order, ms_ins)
                     elif new_parsed == "failed":
-                        ms_ins.status = "issue"
+                        ms_ins.status = "rejected"
+                        ms_ins.reject_count = int(ms_ins.reject_count or 0) + 1
+                        ms_ins.last_reject_reason = order.qc_notes or "验货不合格"
                         ms_ins.note = "验货不合格"
                         ms_ins.updated_by = user.full_name
+                        sync_milestone_holder(db, order, ms_ins)
 
             old_display = (
                 FACTORY_PAYMENT_STATUS_LABELS.get(str(old_raw), str(old_raw))
                 if field == "factory_payment_status"
-                else str(old_raw if old_raw is not None else "")
+                else (
+                    FACTORY_PAYMENT_TYPE_LABELS.get(str(old_raw), str(old_raw))
+                    if field == "factory_payment_type"
+                    else str(old_raw if old_raw is not None else "")
+                )
             )
             new_display = (
                 FACTORY_PAYMENT_STATUS_LABELS.get(str(new_parsed), str(new_parsed))
                 if field == "factory_payment_status"
-                else str(new_parsed if new_parsed is not None else "")
+                else (
+                    FACTORY_PAYMENT_TYPE_LABELS.get(str(new_parsed), str(new_parsed))
+                    if field == "factory_payment_type"
+                    else str(new_parsed if new_parsed is not None else "")
+                )
             )
+            detail_msg = f"{user.full_name} 修改了 {FIELD_LABELS.get(field, field)}"
+            if field == "etd" and etd_change_reason:
+                detail_msg = f"变更原因：{etd_change_reason}"
             db.add(
                 AuditLog(
                     order_item_id=order.id,
+                    stage_key="etd" if field == "etd" else "",
                     actor_name=user.full_name,
                     actor_role=user.role,
                     source="web",
@@ -1043,12 +1421,12 @@ def update_order(order_id: int, patch: dict[str, Any], user: User = Depends(get_
                     field_name=FIELD_LABELS.get(field, field),
                     old_value=old_display,
                     new_value=new_display,
-                    detail=f"{user.full_name} 修改了 {FIELD_LABELS.get(field, field)}",
+                    detail=detail_msg,
                 )
             )
 
     if delivery_changed:
-        handle_delivery_date_change(db, order, old_etd, old_factory_date, user.full_name)
+        handle_delivery_date_change(db, order, old_etd, old_factory_date, user.full_name, reason=etd_change_reason)
     if packing_changed:
         # 整单装柜（仅关联 1 条拼柜记录）时同步更新该拼柜的箱毛体分配，避免与实测数据脱节
         links = db.query(ShipmentOrderLink).filter(ShipmentOrderLink.order_item_id == order.id).all()
@@ -1063,21 +1441,74 @@ def update_order(order_id: int, patch: dict[str, Any], user: User = Depends(get_
 
 
 class MilestonePatchReq(BaseModel):
-    status: Optional[str] = None
-    planned_date: Optional[str] = None
-    is_manual_date: Optional[bool] = None         # 可显式锁定或解除手调锁定（解锁后恢复按模板跟随 ETD）
-    actual_date: Optional[str] = None
+    action: Optional[str] = None                  # push / submit / approve / reject / revise_artwork / mark_na / mark_issue / reopen / update_plan
+    status: Optional[str] = None                  # 兼容旧调用，优先由 action 驱动状态机
+    planned_date: Optional[str] = None            # 计划时间可手工修改（自动手调锁定）
+    is_manual_date: Optional[bool] = None         # 可显式锁定或解除手调锁定
     owner_name: Optional[str] = None
     note: Optional[str] = None
-    artwork_path: Optional[str] = None            # 工艺单提供节点保存内部路径
-    pre_sample_path: Optional[str] = None         # 产前样节点保存路径
-    lab_test_report_path: Optional[str] = None    # 第三方检测节点保存报告路径
-    inspection_report_path: Optional[str] = None  # 验货节点顺手保存局域网路径
+    reason: Optional[str] = None                  # 退回 / 重开 / 已发厂改工艺单 / 逾期改期原因
+    artwork_path: Optional[str] = None            # 工艺单内部路径
+    pre_sample_path: Optional[str] = None         # 产前样路径
+    lab_test_report_path: Optional[str] = None    # 第三方检测报告路径
+    inspection_report_path: Optional[str] = None  # 验货报告路径
 
 
 class RecalculateMilestonesReq(BaseModel):
     include_manual: bool = True
     note: str = ""
+
+
+@app.get("/api/orders/{order_id}/milestones/{stage_key}/logs")
+def get_milestone_logs(
+    order_id: int,
+    stage_key: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """获取单个节点的专属流转留痕（双处留痕：节点弹窗内 + 订单抽屉全局）"""
+    order = db.query(OrderItem).filter(OrderItem.id == order_id).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="订单不存在")
+    if not can_access_department(user, order.department):
+        raise HTTPException(status_code=403, detail="无权查看其他分司订单")
+    if not is_milestone_visible_for_user(user, stage_key):
+        raise HTTPException(status_code=403, detail="当前岗位无权查看此节点留痕")
+    ms = next((m for m in order.milestones if m.stage_key == stage_key), None)
+    stage_name = ms.stage_name if ms else ""
+    logs = (
+        db.query(AuditLog)
+        .filter(
+            AuditLog.order_item_id == order_id,
+            or_(
+                AuditLog.stage_key == stage_key,
+                AuditLog.field_name == stage_name,
+            ),
+        )
+        .order_by(AuditLog.created_at.desc())
+        .limit(40)
+        .all()
+    )
+    return {
+        "stage_key": stage_key,
+        "stage_name": stage_name,
+        "items": [
+            {
+                "id": log.id,
+                "stage_key": log.stage_key or stage_key,
+                "actor_name": log.actor_name,
+                "actor_role": log.actor_role,
+                "source": log.source,
+                "action": log.action,
+                "field_name": log.field_name,
+                "old_value": log.old_value,
+                "new_value": log.new_value,
+                "detail": log.detail,
+                "created_at": log.created_at.isoformat() if log.created_at else None,
+            }
+            for log in logs
+        ],
+    }
 
 
 @app.patch("/api/orders/{order_id}/milestones/{stage_key}")
@@ -1088,7 +1519,17 @@ def update_milestone(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    order = db.query(OrderItem).filter(OrderItem.id == order_id).first()
+    order = (
+        db.query(OrderItem)
+        .options(
+            joinedload(OrderItem.milestones),
+            joinedload(OrderItem.alerts),
+            joinedload(OrderItem.stagings),
+            joinedload(OrderItem.audit_logs),
+        )
+        .filter(OrderItem.id == order_id)
+        .first()
+    )
     if not order:
         raise HTTPException(status_code=404, detail="订单不存在")
     if not can_access_department(user, order.department):
@@ -1097,50 +1538,81 @@ def update_milestone(
     ms = next((m for m in order.milestones if m.stage_key == stage_key), None)
     if not ms:
         raise HTTPException(status_code=404, detail="节点不存在")
-    if not can_edit_milestone(user, ms.owner_role):
+
+    wf = get_stage_workflow(stage_key)
+    reason_text = (body.reason or "").strip()
+    note_text = (body.note or "").strip() if body.note is not None else None
+    effective_reason = reason_text or (note_text or "")
+
+    # 兼容未显式传 action 仅传 status 的调用
+    action = (body.action or "").strip()
+    if not action and body.status:
+        if body.status == "done":
+            action = "approve"
+        elif body.status == "na":
+            action = "mark_na"
+        elif body.status == "issue":
+            action = "mark_issue"
+        elif body.status == "pending" and ms.status in ("done", "na"):
+            action = "reopen"
+
+    available = _get_milestone_available_actions(ms, order, user)
+    available_map = {a["action"]: a for a in available}
+    can_edit_plan = _can_edit_milestone_planned_date(ms, user)
+
+    if action and action != "update_plan":
+        if action not in available_map:
+            raise HTTPException(
+                status_code=403,
+                detail=f"当前角色「{ROLE_LABELS.get(user.role)}」在节点「{ms.stage_name}」当前状态下无权执行此操作",
+            )
+    elif not can_edit_plan and not available:
         raise HTTPException(status_code=403, detail=f"当前角色无权更新「{ms.stage_name}」节点")
 
-    # 工艺单提供（业务）与品质三大核心节点闭环前必须已有对应路径
-    stage_path_map = {
-        "artwork_provide": ("artwork_path", body.artwork_path),
-        "pre_sample": ("pre_sample_path", body.pre_sample_path),
-        "lab_test": ("lab_test_report_path", body.lab_test_report_path),
-        "inspection": ("inspection_report_path", body.inspection_report_path),
+    # 路径字段提前校验
+    path_inputs = {
+        "artwork_path": body.artwork_path,
+        "pre_sample_path": body.pre_sample_path,
+        "lab_test_report_path": body.lab_test_report_path,
+        "inspection_report_path": body.inspection_report_path,
     }
-    target_status = body.status if body.status is not None else ms.status
-    if stage_key in stage_path_map:
-        path_field, incoming_path = stage_path_map[stage_key]
-        effective_path = (
-            incoming_path.strip()
-            if incoming_path is not None
-            else (getattr(order, path_field) or "").strip()
-        )
-        if target_status == "done" and not effective_path:
-            label = STAGE_PATH_LABELS[path_field]
+    if action in available_map:
+        act_meta = available_map[action]
+        req_path = act_meta.get("requires_path")
+        if req_path:
+            incoming_p = path_inputs.get(req_path)
+            eff_p = (
+                incoming_p.strip()
+                if incoming_p is not None
+                else (getattr(order, req_path) or "").strip()
+            )
+            if not eff_p:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"执行「{act_meta['label']}」前，必须先填写「{STAGE_PATH_LABELS.get(req_path, req_path)}」",
+                )
+        if act_meta.get("requires_reason") and not effective_reason:
             raise HTTPException(
                 status_code=400,
-                detail=f"「{ms.stage_name}」标记为已完成闭环前，必须先填写「{label}」",
+                detail=f"执行「{act_meta['label']}」必须填写明确原因",
             )
 
-    # 第二步「工艺单发工厂」必须在业务完成第一步「工艺单提供」后方可闭环
-    if stage_key == "artwork_send_factory" and target_status == "done":
-        provide_ms = next((m for m in order.milestones if m.stage_key == "artwork_provide"), None)
-        if provide_ms and provide_ms.status not in ("done", "na"):
-            raise HTTPException(
-                status_code=400,
-                detail="请先等待业务完成「工艺单提供」并填写工艺单路径后，再闭环「工艺单发工厂」",
-            )
+    changes: list[str] = []
+    action_title = f"更新节点·{ms.stage_name}"
+    old_status_val = ms.status
 
-    changes = []
-    if body.status is not None and body.status != ms.status:
-        changes.append(f"状态: {ms.status} → {body.status}")
-        ms.status = body.status
-        if body.status == "done" and not body.actual_date and not ms.actual_date:
-            ms.actual_date = date.today()
+    # 1. 计划时间调整（允许手工调整，自动手调锁定）
     planned_date_changed = False
     if body.planned_date is not None:
+        if not can_edit_plan and action not in ("push", "submit"):
+            raise HTTPException(status_code=403, detail=f"当前角色无权修改「{ms.stage_name}」的计划日期")
         pd = _parse_iso_date(body.planned_date)
         if pd != ms.planned_date:
+            was_overdue = bool(ms.planned_date and ms.planned_date < date.today() and ms.status not in ("done", "na"))
+            if was_overdue and pd and pd > ms.planned_date and not effective_reason and action not in ("push", "submit"):
+                raise HTTPException(status_code=400, detail="延后已逾期节点的计划日期时，必须填写改期原因")
+            if ms.planned_date is not None:
+                ms.revision_count = int(ms.revision_count or 0) + 1
             changes.append(f"计划日: {ms.planned_date or '空'} → {pd or '空'}")
             ms.planned_date = pd
             planned_date_changed = True
@@ -1148,11 +1620,13 @@ def update_milestone(
                 ms.is_manual_date = False
             elif pd is not None:
                 ms.is_manual_date = True
-                changes.append("已锁定为手调计划日（改 ETD 不自动覆盖）")
+                changes.append("已锁定计划日")
             else:
                 ms.is_manual_date = False
 
     if body.is_manual_date is not None and not planned_date_changed:
+        if not can_edit_plan:
+            raise HTTPException(status_code=403, detail=f"当前角色无权调整「{ms.stage_name}」计划日锁定状态")
         if body.is_manual_date and not ms.is_manual_date:
             ms.is_manual_date = True
             changes.append("已锁定计划日（改 ETD 不自动覆盖）")
@@ -1164,69 +1638,151 @@ def update_milestone(
                 changes.append(f"解除手调锁定并恢复模板计划日: {old_pd or '空'} → {ms.planned_date or '空'}")
             else:
                 changes.append("解除手调锁定（后续将跟随 ETD 自动更新）")
-    if body.actual_date is not None:
-        ad = _parse_iso_date(body.actual_date)
-        if ad != ms.actual_date:
-            changes.append(f"实际日: {ms.actual_date or '空'} → {ad or '空'}")
-            ms.actual_date = ad
-    if body.owner_name is not None and body.owner_name != ms.owner_name:
-        changes.append(f"责任人: {ms.owner_name} → {body.owner_name}")
-        ms.owner_name = body.owner_name
-    if body.note is not None and body.note != ms.note:
-        changes.append(f"备注更新")
-        ms.note = body.note
 
-    # 同步保存工艺单路径及品质三大节点的对应路径与联动状态
-    if stage_key == "artwork_provide":
-        if body.artwork_path is not None:
-            new_p = body.artwork_path.strip()
-            if new_p != (order.artwork_path or ""):
-                order.artwork_path = new_p
-                changes.append(f"工艺单路径: {new_p or '空'}")
-    elif stage_key == "pre_sample" and body.pre_sample_path is not None:
-        new_p = body.pre_sample_path.strip()
-        if new_p != (order.pre_sample_path or ""):
-            order.pre_sample_path = new_p
-            changes.append(f"产前样路径: {new_p or '空'}")
-    elif stage_key == "lab_test":
-        if body.lab_test_report_path is not None:
-            new_p = body.lab_test_report_path.strip()
-            if new_p != (order.lab_test_report_path or ""):
-                order.lab_test_report_path = new_p
-                changes.append(f"第三方检测报告路径: {new_p or '空'}")
-        if ms.status == "done":
+    # 2. 保存随手传入的路径字段
+    for pf, raw_val in path_inputs.items():
+        if raw_val is not None:
+            new_p = raw_val.strip()
+            if new_p != (getattr(order, pf) or ""):
+                setattr(order, pf, new_p)
+                changes.append(f"{STAGE_PATH_LABELS.get(pf, pf)}: {new_p or '空'}")
+
+    if body.owner_name is not None and body.owner_name != ms.owner_name:
+        changes.append(f"主责人: {ms.owner_name} → {body.owner_name}")
+        ms.owner_name = body.owner_name
+
+    if body.note is not None and body.note != ms.note:
+        ms.note = body.note
+        if not action or action == "update_plan":
+            changes.append("备注更新")
+
+    # 3. 执行状态机流转动作（完成日期严格取系统当天 date.today()，严禁倒填）
+    now_utc = datetime.utcnow()
+    today_dt = date.today()
+
+    if action == "push":
+        ms.status = "waiting_partner"
+        ms.submitted_at = now_utc
+        ms.last_reject_reason = ""
+        sync_milestone_holder(db, order, ms)
+        action_title = f"推送待办·{ms.stage_name}"
+        changes.append(f"品质已推送给{ROLE_SHORT_LABELS.get(ms.holder_role, '')}（{ms.holder_name}）处理")
+
+    elif action == "submit":
+        ms.status = "in_review"
+        ms.submitted_at = now_utc
+        ms.last_reject_reason = ""
+        sync_milestone_holder(db, order, ms)
+        if stage_key == "inspection":
+            order.inspection_status = "pending"
+        action_title = f"{available_map[action]['label']}·{ms.stage_name}"
+        changes.append(
+            f"{user.full_name} 点击「{available_map[action]['label']}」（系统时间 {today_dt.isoformat()}），球转交{ROLE_SHORT_LABELS.get(ms.holder_role, '')}（{ms.holder_name}）"
+        )
+
+    elif action == "approve":
+        ms.status = "done"
+        ms.actual_date = today_dt  # 铁律：完成时间严格以点按钮的系统日期为准
+        ms.submitted_at = now_utc
+        ms.last_reject_reason = ""
+        sync_milestone_holder(db, order, ms)
+        action_title = f"闭环完成·{ms.stage_name}"
+        changes.append(f"确认闭环（系统完成日 {today_dt.isoformat()}）")
+
+        if stage_key == "lab_test":
             order.requires_lab_test = True
             order.lab_test_result = "通过"
-        elif ms.status == "issue":
-            order.requires_lab_test = True
-            order.lab_test_result = "未通过"
-        elif ms.status == "na":
+        elif stage_key == "inspection":
+            order.inspection_status = "passed"
+        elif stage_key == "production_start":
+            # 12/23 周会铁律：产前样或第三方检测未闭环即大货上线 -> 自动暴露为「特采/带病下行」
+            ps_ms = next((m for m in order.milestones if m.stage_key == "pre_sample"), None)
+            lab_ms = next((m for m in order.milestones if m.stage_key == "lab_test"), None)
+            unclosed_qa = []
+            if ps_ms and ps_ms.status not in ("done", "na"):
+                unclosed_qa.append("产前样未闭环")
+            if lab_ms and _requires_lab_test_for_order(order) and lab_ms.status not in ("done", "na"):
+                unclosed_qa.append("第三方检测未通过")
+            if unclosed_qa:
+                order.is_special_concession = True
+                tip = f"大货上线时存在未闭环品质控点（{'、'.join(unclosed_qa)}），系统已自动标记为特采/带病下行并通知品质。"
+                order.qc_notes = f"{order.qc_notes}；{tip}".strip("；")
+                changes.append(f"⚠️ 自动标特采：{'、'.join(unclosed_qa)}")
+
+    elif action == "reject":
+        ms.status = "rejected"
+        ms.submitted_at = None
+        ms.reject_count = int(ms.reject_count or 0) + 1
+        ms.last_reject_reason = effective_reason
+        ms.note = effective_reason
+        sync_milestone_holder(db, order, ms)
+        if stage_key == "inspection":
+            order.inspection_status = "failed"
+        action_title = f"退回修改·{ms.stage_name}"
+        changes.append(
+            f"退回给{ROLE_SHORT_LABELS.get(ms.holder_role, '')}（{ms.holder_name}），第 {ms.reject_count} 次退回，原因：{effective_reason}"
+        )
+
+    elif action == "revise_artwork":
+        ms.status = "in_review"
+        ms.actual_date = None
+        ms.submitted_at = now_utc
+        ms.revision_count = int(ms.revision_count or 0) + 1
+        ms.last_reject_reason = ""
+        sync_milestone_holder(db, order, ms)
+        action_title = f"更新新版工艺单·重发工厂"
+        changes.append(f"业务更新工艺单路径（第 {ms.revision_count} 次修订），球重新转交跟单重发工厂，原因：{effective_reason}")
+
+    elif action == "mark_na":
+        ms.status = "na"
+        ms.actual_date = None
+        ms.submitted_at = None
+        sync_milestone_holder(db, order, ms)
+        if stage_key == "lab_test":
             order.requires_lab_test = False
             order.lab_test_result = "无需测试"
-    elif stage_key == "inspection":
-        if body.inspection_report_path is not None:
-            new_p = body.inspection_report_path.strip()
-            if new_p != (order.inspection_report_path or ""):
-                order.inspection_report_path = new_p
-                changes.append(f"验货报告路径: {new_p or '空'}")
-        if ms.status == "done":
-            order.inspection_status = "passed"
-        elif ms.status == "issue":
-            order.inspection_status = "failed"
+        action_title = f"标记无需·{ms.stage_name}"
+        changes.append("标记为无需此项")
+
+    elif action == "mark_issue":
+        ms.status = "issue"
+        ms.note = effective_reason
+        sync_milestone_holder(db, order, ms)
+        if stage_key == "lab_test":
+            order.requires_lab_test = True
+            order.lab_test_result = "未通过"
+        action_title = f"标记异常·{ms.stage_name}"
+        changes.append(f"标记异常：{effective_reason}")
+
+    elif action == "reopen":
+        ms.status = "pending"
+        ms.actual_date = None
+        ms.submitted_at = None
+        ms.revision_count = int(ms.revision_count or 0) + 1
+        sync_milestone_holder(db, order, ms)
+        if stage_key == "lab_test":
+            order.requires_lab_test = True
+            order.lab_test_result = "测试中"
+        elif stage_key == "inspection":
+            order.inspection_status = "pending"
+        action_title = f"重开更正·{ms.stage_name}"
+        changes.append(f"从 {old_status_val} 重开（第 {ms.revision_count} 次修改），原因：{effective_reason}")
 
     ms.updated_by = user.full_name
-    ms.updated_at = datetime.utcnow()
+    ms.updated_at = now_utc
     if changes:
         db.add(
             AuditLog(
                 order_item_id=order.id,
+                stage_key=ms.stage_key,
                 actor_name=user.full_name,
                 actor_role=user.role,
                 source="web",
-                action=f"更新节点·{ms.stage_name}",
+                action=action_title,
                 field_name=ms.stage_name,
+                old_value=old_status_val if old_status_val != ms.status else "",
                 new_value="；".join(changes),
-                detail=body.note or "；".join(changes),
+                detail=effective_reason or "；".join(changes),
             )
         )
 
@@ -1554,6 +2110,8 @@ def confirm_import_contract(
                 unchanged_count += 1
         else:
             audit_res = it.get("pre_contract_audit_result") or "合格"
+            parsed_etd = _parse_iso_date(body.etd)
+            fp_type, fp_days = infer_payment_type_and_days(hdr.get("payment_term", ""))
             order = OrderItem(
                 department=body.department,
                 customer_name=body.customer_name,
@@ -1585,9 +2143,12 @@ def confirm_import_contract(
                 unit_price=it.get("unit_price"),
                 total_amount=it.get("total_amount"),
                 payment_term=hdr.get("payment_term", ""),
+                factory_payment_type=fp_type,
+                factory_payment_credit_days=fp_days,
                 port_of_loading=hdr.get("port_of_loading", "NINGBO"),
                 remarks=it.get("remarks", ""),
-                etd=_parse_iso_date(body.etd),
+                etd=parsed_etd,
+                initial_etd=parsed_etd,
                 factory_delivery_date=_parse_iso_date(hdr.get("factory_delivery_date")),
                 artwork_plan_date=_parse_iso_date(hdr.get("artwork_plan_date")),
                 pre_contract_audit_result=audit_res,
@@ -1750,7 +2311,7 @@ def list_alerts(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    sync_artwork_send_alerts(db)
+    sync_handoff_alerts(db)
     q = db.query(OrderAlert).join(OrderItem).filter(OrderItem.is_archived == False)
     if status != "all":
         q = q.filter(OrderAlert.status == status)
@@ -1856,10 +2417,10 @@ def close_alert(alert_id: int, body: CloseAlertReq, user: User = Depends(get_cur
             status_code=400,
             detail="「未填外销 ETD」警示不可手动关闭，请由业务在订单详情中填写外销 ETD 后由系统自动闭环",
         )
-    if alert.alert_type == "artwork_send_pending":
+    if alert.alert_type in ("artwork_send_pending", "handoff_pending", "milestone_rejected"):
         raise HTTPException(
             status_code=400,
-            detail="「待发送工艺单给工厂」警示不可手动关闭，请由跟单完成「工艺单发工厂」节点后由系统自动闭环",
+            detail="跨角色接力待办/退回警示不可绕过关闭，请到对应节点点击确认、提交或退回按钮完成闭环",
         )
 
     if not body.close_note.strip():
@@ -1949,7 +2510,7 @@ def reassign_alert(
 # ======================== 6. 周会风险直出 & 每日企微异常日报 ========================
 @app.get("/api/reports/weekly-risk")
 def weekly_risk_report(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    sync_artwork_send_alerts(db)
+    sync_handoff_alerts(db)
     q = (
         db.query(OrderItem)
         .options(joinedload(OrderItem.milestones), joinedload(OrderItem.alerts))
@@ -2353,11 +2914,13 @@ def list_factory_payments(
     supplier: str = Query(default=""),
     department: str = Query(default=""),
     status: str = Query(default="all"),  # all / overdue / planned / unscheduled / paid
-    archive_scope: str = Query(default="all"),  # all / active / archived
+    payment_type: str = Query(default="all"),  # all / cod / monthly / deposit_balance
+    payment_archived: str = Query(default="active"),  # active(未归档付款) / archived(已付归档) / all
+    archive_scope: str = Query(default="all"),  # all / active / archived (订单本身归档态)
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """跟单供应商付款台账汇总接口（品质端口隐藏；业务按分司隔离；财务/管理/跟单/供管/本司业务可见采购金额）"""
+    """跟单供应商付款台账汇总接口（支持带款提货/月结自动算排款日/定金+尾款分类、付款日看板与付完归档）"""
     if user.role == "qa":
         raise HTTPException(status_code=403, detail="品质端口仅查看品质相关信息，不访问供应商付款台账")
     query = db.query(OrderItem).options(joinedload(OrderItem.milestones))
@@ -2371,7 +2934,6 @@ def list_factory_payments(
     elif archive_scope == "archived":
         query = query.filter(OrderItem.is_archived == True)
 
-    # 先收集当前分司/归档范围内的完整供应商列表，避免选中某供应商后下拉选项消失
     all_suppliers = sorted(
         {
             row[0]
@@ -2395,6 +2957,7 @@ def list_factory_payments(
                 OrderItem.product_name.ilike(like),
                 OrderItem.supplier_name.ilike(like),
                 OrderItem.customer_name.ilike(like),
+                OrderItem.payment_term.ilike(like),
                 OrderItem.factory_payment_note.ilike(like),
             )
         )
@@ -2404,7 +2967,6 @@ def list_factory_payments(
     show_unit, show_total = can_view_price(user, db)
     can_edit = can_edit_field(user, "factory_payment_status")
 
-    # 基于当前搜索/分司/供应商/归档范围计算全状态 KPI（不受状态 tab 筛掉）
     paid_count = 0
     planned_count = 0
     overdue_count = 0
@@ -2412,6 +2974,10 @@ def list_factory_payments(
     unscheduled_count = 0
     active_count = 0
     archived_count = 0
+    payment_archived_count = 0
+    cod_count = 0
+    monthly_count = 0
+    deposit_balance_count = 0
     paid_amount = 0.0
     unpaid_amount = 0.0
     overdue_amount = 0.0
@@ -2419,7 +2985,9 @@ def list_factory_payments(
     rows = []
     for o in orders:
         fp_status = o.factory_payment_status or "unscheduled"
-        light = _compute_factory_payment_light(o, today)
+        fp_type = o.factory_payment_type or "cod"
+        fp_archived = bool(o.factory_payment_archived)
+        light = compute_factory_payment_light(o, today)
         is_overdue = fp_status == "planned" and light["light"] == "red"
         is_due_soon = fp_status == "planned" and light["light"] == "yellow"
         amt = float(o.total_amount) if o.total_amount is not None else 0.0
@@ -2428,6 +2996,21 @@ def list_factory_payments(
             archived_count += 1
         else:
             active_count += 1
+        if fp_archived:
+            payment_archived_count += 1
+
+        # 未归档付款范围下统计核心 KPI（当切到 archived 或 all 时也保持清晰统计）
+        if payment_archived == "active" and fp_archived:
+            continue
+        if payment_archived == "archived" and not fp_archived:
+            continue
+
+        if fp_type == "cod":
+            cod_count += 1
+        elif fp_type == "monthly":
+            monthly_count += 1
+        else:
+            deposit_balance_count += 1
 
         if fp_status == "paid":
             paid_count += 1
@@ -2444,6 +3027,8 @@ def list_factory_payments(
             unscheduled_count += 1
             unpaid_amount += amt
 
+        if payment_type != "all" and fp_type != payment_type:
+            continue
         if status == "overdue" and not is_overdue:
             continue
         if status == "planned" and fp_status != "planned":
@@ -2455,6 +3040,10 @@ def list_factory_payments(
 
         docs_ms = next((m for m in o.milestones if m.stage_key == "shipping_docs"), None)
         base_dt = get_base_delivery_date(o)
+        rule_hint = ""
+        if fp_type in ("monthly", "deposit_balance") and o.warehouse_in_date and o.factory_payment_credit_days:
+            _, _, rule_hint = calculate_monthly_schedule(o.warehouse_in_date, o.factory_payment_credit_days)
+
         rows.append(
             {
                 "id": o.id,
@@ -2475,11 +3064,24 @@ def list_factory_payments(
                 "price_visible": show_unit or show_total,
                 "total_amount": o.total_amount if show_total else None,
                 "base_delivery_date": base_dt.isoformat() if base_dt else None,
+                "factory_delivery_date": o.factory_delivery_date.isoformat() if o.factory_delivery_date else None,
                 "shipping_docs_done": bool(docs_ms and docs_ms.status == "done"),
                 "shipping_docs_date": (
                     docs_ms.actual_date.isoformat() if docs_ms and docs_ms.actual_date else None
                 ),
                 "is_archived": o.is_archived,
+                "factory_payment_type": fp_type,
+                "factory_payment_type_label": FACTORY_PAYMENT_TYPE_LABELS.get(fp_type, "带款提货"),
+                "factory_payment_credit_days": o.factory_payment_credit_days,
+                "warehouse_in_date": o.warehouse_in_date.isoformat() if o.warehouse_in_date else None,
+                "factory_payment_due_date": (
+                    o.factory_payment_due_date.isoformat() if o.factory_payment_due_date else None
+                ),
+                "factory_deposit_paid": bool(o.factory_deposit_paid),
+                "factory_deposit_date": (
+                    o.factory_deposit_date.isoformat() if o.factory_deposit_date else None
+                ),
+                "factory_deposit_amount": o.factory_deposit_amount if show_total else None,
                 "factory_payment_status": fp_status,
                 "factory_payment_planned_date": (
                     o.factory_payment_planned_date.isoformat() if o.factory_payment_planned_date else None
@@ -2488,6 +3090,8 @@ def list_factory_payments(
                     o.factory_payment_date.isoformat() if o.factory_payment_date else None
                 ),
                 "factory_payment_note": o.factory_payment_note or "",
+                "factory_payment_archived": fp_archived,
+                "schedule_rule_hint": rule_hint,
                 "factory_payment_light": light,
                 "is_overdue": is_overdue,
                 "can_edit_factory_payment": can_edit,
@@ -2512,14 +3116,18 @@ def list_factory_payments(
 
     return {
         "summary": {
-            "total_count": len(orders),
+            "total_count": paid_count + planned_count + unscheduled_count,
             "active_count": active_count,
             "archived_count": archived_count,
+            "payment_archived_count": payment_archived_count,
             "overdue_count": overdue_count,
             "planned_count": planned_count,
             "due_soon_count": due_soon_count,
             "unscheduled_count": unscheduled_count,
             "paid_count": paid_count,
+            "cod_count": cod_count,
+            "monthly_count": monthly_count,
+            "deposit_balance_count": deposit_balance_count,
             "price_visible": show_total,
             "paid_amount": round(paid_amount, 2) if show_total else None,
             "unpaid_amount": round(unpaid_amount, 2) if show_total else None,

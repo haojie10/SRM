@@ -112,6 +112,8 @@ class OrderItem(Base):
 
     # 核心交期基准：有 ETD 用 ETD，无 ETD 用工厂交期倒推
     etd = Column(Date, nullable=True, index=True)
+    initial_etd = Column(Date, nullable=True)  # 首次确认的外销 ETD（用于追踪 ETD 偏移）
+    etd_change_count = Column(Integer, default=0, nullable=False)  # ETD 二次修改次数
     sales_delivery_date = Column(Date, nullable=True)
     factory_delivery_date = Column(Date, nullable=True, index=True)
     artwork_plan_date = Column(Date, nullable=True)
@@ -134,11 +136,19 @@ class OrderItem(Base):
     payment_date = Column(Date, nullable=True)
     invoice_status = Column(String(64), default="未开票")  # 未开票 / 已交 / 已核销
 
-    # 跟单供应商付款台账（独立于财务结算与归档闭环）
+    # 跟单供应商付款台账（支持带款提货 / 月结自动算排款日 / 定金+尾款 / 付完独立归档）
+    factory_payment_type = Column(String(24), default="cod", index=True)  # cod(带款提货) / monthly(月结) / deposit_balance(定金+尾款)
+    factory_payment_credit_days = Column(Integer, nullable=True)  # 月结账期天数（如 30/45/60）
+    warehouse_in_date = Column(Date, nullable=True)  # 进仓日（月结推算到期日基准）
+    factory_payment_due_date = Column(Date, nullable=True)  # 账期到期日（进仓日 + 账期天数）
+    factory_deposit_paid = Column(Boolean, default=False, nullable=False)  # 定金是否已付
+    factory_deposit_date = Column(Date, nullable=True)  # 定金实付日
+    factory_deposit_amount = Column(Float, nullable=True)  # 定金金额（可选）
     factory_payment_status = Column(String(24), default="unscheduled", index=True)  # unscheduled / planned / paid
     factory_payment_planned_date = Column(Date, nullable=True, index=True)
     factory_payment_date = Column(Date, nullable=True)
     factory_payment_note = Column(Text, default="")
+    factory_payment_archived = Column(Boolean, default=False, nullable=False, index=True)  # 付完后跟单可独立归档此笔付款
 
     # 状态与归档
     is_archived = Column(Boolean, default=False, index=True)
@@ -181,13 +191,19 @@ class OrderMilestone(Base):
     stage_key = Column(String(48), nullable=False)
     stage_name = Column(String(64), nullable=False)
     sort_order = Column(Integer, default=0)
-    owner_role = Column(String(32), default="merchandiser")
+    owner_role = Column(String(32), default="merchandiser")  # 节点最终收口/主责岗位
     owner_name = Column(String(64), default="")
+    holder_role = Column(String(32), default="")  # 当前持球待办岗位（sales/merchandiser/qa/finance，闭环为空）
+    holder_name = Column(String(64), default="")  # 当前持球待办人姓名
     planned_date = Column(Date, nullable=True)
-    is_manual_date = Column(Boolean, default=False, nullable=False)  # True 表示跟单/人工已手调锁定，改 ETD 不自动覆盖
-    actual_date = Column(Date, nullable=True)
-    # pending / in_progress / done / issue / na
+    is_manual_date = Column(Boolean, default=False, nullable=False)  # True 表示人工已手调锁定，改 ETD 不自动覆盖
+    actual_date = Column(Date, nullable=True)  # 严格由点击确认按钮时的系统日期写入
+    submitted_at = Column(DateTime, nullable=True)  # 最近一次交接/推送/提交的系统时间戳（防倒填）
+    # pending / waiting_partner / in_review / rejected / done / issue / na
     status = Column(String(24), default="pending")
+    reject_count = Column(Integer, default=0, nullable=False)  # 退回次数
+    revision_count = Column(Integer, default=0, nullable=False)  # 改期/重开修改次数
+    last_reject_reason = Column(Text, default="")  # 最近一次退回原因
     note = Column(Text, default="")
     updated_by = Column(String(64), default="")
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -249,6 +265,7 @@ class AuditLog(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     order_item_id = Column(Integer, ForeignKey("order_items.id", ondelete="CASCADE"), nullable=False, index=True)
+    stage_key = Column(String(48), default="", index=True)  # 关联节点 key（用于双处留痕：节点内+订单全局）
     actor_name = Column(String(64), nullable=False)
     actor_role = Column(String(32), default="")
     source = Column(String(32), default="web")  # web / pdf_import / mcp_agent / system

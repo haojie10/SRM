@@ -15,7 +15,16 @@ export interface UserInfo {
 export interface TrafficLight {
   light: 'green' | 'yellow' | 'red' | 'gray' | 'idle'
   label: string
+  sub_label?: string
   days_diff: number | null
+}
+
+export interface MilestoneAction {
+  action: string
+  label: string
+  style: 'primary' | 'success' | 'danger' | 'warning' | 'neutral'
+  requires_reason: boolean
+  requires_path: string | null
 }
 
 export interface MilestoneItem {
@@ -25,14 +34,24 @@ export interface MilestoneItem {
   sort_order: number
   owner_role: string
   owner_name: string
+  holder_role: string
+  holder_role_label: string
+  holder_name: string
+  is_my_turn: boolean
   planned_date: string | null
   is_manual_date?: boolean
   actual_date: string | null
-  status: 'pending' | 'in_progress' | 'done' | 'issue' | 'na'
+  submitted_at?: string | null
+  status: 'pending' | 'waiting_partner' | 'in_review' | 'rejected' | 'in_progress' | 'done' | 'issue' | 'na'
+  reject_count: number
+  revision_count: number
+  last_reject_reason: string
   note: string
   updated_by: string
   updated_at: string | null
   traffic_light: TrafficLight
+  available_actions: MilestoneAction[]
+  can_edit_planned_date: boolean
   can_edit: boolean
 }
 
@@ -101,6 +120,7 @@ export interface StagingItem {
 
 export interface AuditLogItem {
   id: number
+  stage_key?: string
   actor_name: string
   actor_role: string
   source: string
@@ -146,6 +166,8 @@ export interface OrderItem {
   port_of_loading: string
   remarks: string
   etd: string | null
+  initial_etd?: string | null
+  etd_change_count?: number
   sales_delivery_date: string | null
   factory_delivery_date: string | null
   artwork_plan_date: string | null
@@ -166,10 +188,20 @@ export interface OrderItem {
   shipment_no: string
   payment_date: string | null
   invoice_status: string
+  factory_payment_type: 'cod' | 'monthly' | 'deposit_balance'
+  factory_payment_type_label: string
+  factory_payment_credit_days: number | null
+  warehouse_in_date: string | null
+  factory_payment_due_date: string | null
+  factory_deposit_paid: boolean
+  factory_deposit_date: string | null
+  factory_deposit_amount: number | null
   factory_payment_status: 'unscheduled' | 'planned' | 'paid'
   factory_payment_planned_date: string | null
   factory_payment_date: string | null
   factory_payment_note: string
+  factory_payment_archived: boolean
+  schedule_rule_hint?: string
   factory_payment_light: TrafficLight
   can_edit_factory_payment?: boolean
   is_archived: boolean
@@ -177,6 +209,8 @@ export interface OrderItem {
   can_archive?: boolean
   urgency_group: 'urgent' | 'upcoming' | 'normal' | 'archived'
   progress_pct: number
+  my_todo_count: number
+  my_todo_stages: string[]
   price_visible: boolean
   unit_price: number | null
   total_amount: number | null
@@ -224,11 +258,15 @@ export interface FactoryPaymentSummary {
   total_count: number
   active_count: number
   archived_count: number
+  payment_archived_count: number
   overdue_count: number
   planned_count: number
   due_soon_count: number
   unscheduled_count: number
   paid_count: number
+  cod_count: number
+  monthly_count: number
+  deposit_balance_count: number
   price_visible: boolean
   paid_amount: number | null
   unpaid_amount: number | null
@@ -254,13 +292,24 @@ export interface FactoryPaymentLedgerItem {
   price_visible: boolean
   total_amount: number | null
   base_delivery_date: string | null
+  factory_delivery_date: string | null
   shipping_docs_done: boolean
   shipping_docs_date: string | null
   is_archived: boolean
+  factory_payment_type: 'cod' | 'monthly' | 'deposit_balance'
+  factory_payment_type_label: string
+  factory_payment_credit_days: number | null
+  warehouse_in_date: string | null
+  factory_payment_due_date: string | null
+  factory_deposit_paid: boolean
+  factory_deposit_date: string | null
+  factory_deposit_amount: number | null
   factory_payment_status: 'unscheduled' | 'planned' | 'paid'
   factory_payment_planned_date: string | null
   factory_payment_date: string | null
   factory_payment_note: string
+  factory_payment_archived: boolean
+  schedule_rule_hint?: string
   factory_payment_light: TrafficLight
   is_overdue: boolean
   can_edit_factory_payment: boolean

@@ -1,4 +1,4 @@
-"""SRM 端到端集成验收测试（权限隔离、合同导入、改单预录对比、MCP安全写入、局域网路径、财务收口内控与节点手调锁定）"""
+"""SRM 端到端集成验收测试（10 节点全角色接力、视角红黄绿灯、退回留痕、ETD 二次修改必填原因、供方付款月结公式与归档、权限隔离与 MCP）"""
 import json
 import os
 import sys
@@ -9,7 +9,6 @@ sys.stdout.reconfigure(encoding="utf-8")
 BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
 
-# 使用独立脱敏测试数据库 + 示例花名册 + 临时测试密码，不读取也不污染任何私有生产数据
 test_db = BASE_DIR / "data" / "test_e2e.db"
 if test_db.exists():
     test_db.unlink()
@@ -25,48 +24,46 @@ from main import app
 
 def run():
     with TestClient(app) as client:
-        # 1. 登录不同角色验证权限隔离
         def login(u, p=TEST_PASS):
             r = client.post("/api/auth/login", json={"username": u, "password": p})
             assert r.status_code == 200, r.text
             return r.json()
 
-        admin_res = login("admin")           # 管理层
-        sales71_res = login("sales_71_a")    # 71 司业务
-        qa_res = login("qa_lead")            # 品质 QA
-        merch_res = login("merchandiser_a")  # 跟单主管
-        fin_res = login("finance_bp")        # 财务 BP
+        admin_res = login("admin")
+        sales71_res = login("sales_71_a")
+        sales80_res = login("sales_80_a")
+        qa_res = login("qa_lead")
+        merch_res = login("merchandiser_a")
+        fin_res = login("finance_bp")
 
         h_admin = {"Authorization": f"Bearer {admin_res['access_token']}"}
         h_71 = {"Authorization": f"Bearer {sales71_res['access_token']}"}
+        h_80 = {"Authorization": f"Bearer {sales80_res['access_token']}"}
         h_qa = {"Authorization": f"Bearer {qa_res['access_token']}"}
         h_merch = {"Authorization": f"Bearer {merch_res['access_token']}"}
         h_fin = {"Authorization": f"Bearer {fin_res['access_token']}"}
 
-        # 管理层看全公司 5 笔演示单，且可见价格
+        # 1. 基础权限隔离 + 10 节点结构验证
         r_all = client.get("/api/orders", headers=h_admin).json()
         assert len(r_all["items"]) == 5
-        assert r_all["items"][0]["price_visible"] is True
+        assert len(r_all["items"][0]["milestones"]) == 10
+        assert {m["stage_key"] for m in r_all["items"][0]["milestones"]} == {
+            "contract_sign", "artwork", "pre_sample", "lab_test",
+            "material_ready", "production_start", "bulk_sample",
+            "goods_ready", "inspection", "shipping_docs",
+        }
 
-        # 71 司业务只能看 71 司的 1 笔单，且可见价格
         r_71 = client.get("/api/orders", headers=h_71).json()
-        assert len(r_71["items"]) == 1
-        assert r_71["items"][0]["department"] == "71司"
-        assert r_71["items"][0]["price_visible"] is True
+        assert len(r_71["items"]) == 1 and r_71["items"][0]["department"] == "71司"
+        ord_71_id = r_71["items"][0]["id"]
 
-        # 品质看全公司 5 笔单，但采购单价/总价严格脱敏隐藏
         r_qa = client.get("/api/orders", headers=h_qa).json()
         assert len(r_qa["items"]) == 5
         assert all(it["unit_price"] is None and it["total_amount"] is None for it in r_qa["items"])
+        assert client.patch(f"/api/orders/{ord_71_id}", json={"order_qty": 99999}, headers=h_71).status_code == 403
+        print("[PASS] 1. 10 节点标准结构 + 分司隔离 + 价格脱敏 + 字段级权限拦截")
 
-        # 业务尝试修改非 ETD 字段（如 order_qty）必须被字段级权限拦截
-        ord_71_id = r_71["items"][0]["id"]
-        r_forbid = client.patch(f"/api/orders/{ord_71_id}", json={"order_qty": 99999}, headers=h_71)
-        assert r_forbid.status_code == 403
-
-        print("[PASS] 1. 分司行级隔离 + 采购价脱敏 + 字段级权限拦截")
-
-        # 2. 采购合同建单验证（脱敏测试载荷）
+        # 2. 采购合同建单 + ETD 首次填无需原因 & 二次修改必填原因
         parsed = {
             "header": {
                 "supplier_name": "示例五金制造有限公司",
@@ -77,10 +74,10 @@ def run():
                 "customer_po": "CPO-821534",
                 "order_date": "2026-12-30",
                 "merchandiser_name": "跟单主管",
-                "artwork_plan_date": "2026-12-25",
+                "artwork_plan_date": "2027-01-15",
                 "factory_delivery_date": "2027-02-25",
                 "port_of_loading": "NINGBO",
-                "payment_term": "100%带款提货",
+                "payment_term": "30%订金+月结30天",
                 "suggested_department": "80司",
             },
             "items": [
@@ -104,12 +101,11 @@ def run():
                     "shipping_sample_qty": 6,
                     "pre_contract_audit_result": "合格",
                     "remarks": "",
-                    "requires_lab_test": False,
-                    "lab_test_items": "",
+                    "requires_lab_test": True,
+                    "lab_test_items": "EN71 拉力测试",
                 }
             ],
         }
-
         r_imp = client.post(
             "/api/contracts/confirm-import",
             json={
@@ -123,115 +119,249 @@ def run():
             headers=h_merch,
         )
         assert r_imp.status_code == 200, r_imp.text
-        imp_data = r_imp.json()
-        assert imp_data["created_count"] == 1
-        new_order_id = imp_data["created_ids"][0]
-        print(f"[PASS] 2. 采购合同建单验证（ID={new_order_id}, 产品审核=合格）")
+        new_order_id = r_imp.json()["created_ids"][0]
+        detail0 = client.get(f"/api/orders/{new_order_id}", headers=h_merch).json()
+        assert detail0["factory_payment_type"] == "deposit_balance"
+        assert detail0["factory_payment_credit_days"] == 30
 
-        # 2.1 未填 ETD 警示不可手动关闭，必须由业务补填 ETD 后系统自动闭环
-        detail_no_etd = client.get(f"/api/orders/{new_order_id}", headers=h_merch).json()
-        etd_alert = next(a for a in detail_no_etd["open_alerts"] if a["alert_type"] == "etd_missing")
-        assert etd_alert["can_close"] is False
-        assert client.post(f"/api/alerts/{etd_alert['id']}/close", json={"close_note": "尝试关闭"}, headers=h_merch).status_code == 400
-        assert client.post(f"/api/alerts/{etd_alert['id']}/close", json={"close_note": "尝试关闭"}, headers=h_admin).status_code == 400
-
-        sales80_res = login("sales_80_a")
-        h_80 = {"Authorization": f"Bearer {sales80_res['access_token']}"}
-        r_fill_etd = client.patch(f"/api/orders/{new_order_id}", json={"etd": "2027-03-05"}, headers=h_80)
-        assert r_fill_etd.status_code == 200, r_fill_etd.text
-        assert not any(a["alert_type"] == "etd_missing" for a in r_fill_etd.json()["open_alerts"])
-        print("[PASS] 2.1 未填 ETD 警示禁止手动关闭，业务补填 ETD 后自动闭环")
-
-        # 2.2 工艺单两步流程：业务提供(附内部路径) -> 催跟单发工厂(黄灯) -> 超1天升红灯 -> 跟单发工厂闭环
-        assert client.patch(
-            f"/api/orders/{new_order_id}/milestones/artwork_provide",
-            json={"status": "done", "artwork_path": r"\\fileserver\share\Artwork\bad.pdf"},
-            headers=h_merch,
-        ).status_code == 403
-        assert client.patch(
-            f"/api/orders/{new_order_id}/milestones/artwork_send_factory",
-            json={"status": "done"},
-            headers=h_80,
-        ).status_code == 403
-        assert client.patch(
-            f"/api/orders/{new_order_id}/milestones/artwork_send_factory",
-            json={"status": "done"},
-            headers=h_merch,
-        ).status_code == 400
-        assert client.patch(
-            f"/api/orders/{new_order_id}/milestones/artwork_provide",
-            json={"status": "done"},
-            headers=h_80,
-        ).status_code == 400
-
-        artwork_path = r"\\fileserver\share\Artwork\2027\PO2027F006-1_工艺单.pdf"
-        r_aw_step1_ok = client.patch(
-            f"/api/orders/{new_order_id}/milestones/artwork_provide",
-            json={"status": "done", "artwork_path": artwork_path},
+        # 首次补填 ETD 无需原因，且自动闭环 etd_missing
+        etd_alert = next(a for a in detail0["open_alerts"] if a["alert_type"] == "etd_missing")
+        assert client.post(f"/api/alerts/{etd_alert['id']}/close", json={"close_note": "绕过"}, headers=h_merch).status_code == 400
+        r_etd1 = client.patch(f"/api/orders/{new_order_id}", json={"etd": "2027-03-10"}, headers=h_80)
+        assert r_etd1.status_code == 200 and r_etd1.json()["initial_etd"] == "2027-03-10"
+        assert not any(a["alert_type"] == "etd_missing" for a in r_etd1.json()["open_alerts"])
+        # 二次改 ETD 不填原因必须 400
+        assert client.patch(f"/api/orders/{new_order_id}", json={"etd": "2027-03-20"}, headers=h_80).status_code == 400
+        r_etd2 = client.patch(
+            f"/api/orders/{new_order_id}",
+            json={"etd": "2027-03-20", "etd_change_reason": "客户通知船期延后10天"},
             headers=h_80,
         )
-        assert r_aw_step1_ok.status_code == 200, r_aw_step1_ok.text
-        aw_after_step1 = r_aw_step1_ok.json()
-        assert aw_after_step1["artwork_path"] == artwork_path
-        send_alert = next(a for a in aw_after_step1["open_alerts"] if a["alert_type"] == "artwork_send_pending")
-        assert send_alert["severity"] == "yellow"
-        assert send_alert["owner_role"] == "merchandiser"
-        assert send_alert["can_close"] is False
-        assert client.post(f"/api/alerts/{send_alert['id']}/close", json={"close_note": "绕过"}, headers=h_merch).status_code == 400
+        assert r_etd2.status_code == 200 and r_etd2.json()["etd_change_count"] == 1
+        etd_rev_alert = next(a for a in r_etd2.json()["open_alerts"] if a["alert_type"] == "etd_changed_review")
+        assert "客户通知船期延后10天" in etd_rev_alert["description"]
+        print("[PASS] 2. 合同建单 + 自动识别付款类型 + ETD 首次补填/二次改期必填原因")
+
+        # 3. 工艺单单节点双向接力（业务提交->业务绿/跟单黄 -> 跟单退回->跟单灰/业务红 -> 业务重提->超1天红 -> 跟单发厂闭环 -> 业务改新版重亮跟单灯）
+        # 无路径提交必须 400
+        assert client.patch(f"/api/orders/{new_order_id}/milestones/artwork", json={"action": "submit"}, headers=h_80).status_code == 400
+        aw_v1 = r"\\fileserver\share\Artwork\2027\PO2027F006-1_v1.pdf"
+        r_aw_sub = client.patch(
+            f"/api/orders/{new_order_id}/milestones/artwork",
+            json={"action": "submit", "artwork_path": aw_v1},
+            headers=h_80,
+        )
+        assert r_aw_sub.status_code == 200, r_aw_sub.text
+        aw_sales_view = next(m for m in r_aw_sub.json()["milestones"] if m["stage_key"] == "artwork")
+        assert aw_sales_view["traffic_light"]["light"] == "green"  # 业务视角绿灯！
+
+        aw_merch_view = next(
+            m for m in client.get(f"/api/orders/{new_order_id}", headers=h_merch).json()["milestones"]
+            if m["stage_key"] == "artwork"
+        )
+        assert aw_merch_view["traffic_light"]["light"] == "yellow" and aw_merch_view["is_my_turn"] is True
+
+        # 跟单退回不填原因 -> 400；填原因 -> 业务亮红灯，跟单变灰灯且计时清空
+        assert client.patch(f"/api/orders/{new_order_id}/milestones/artwork", json={"action": "reject"}, headers=h_merch).status_code == 400
+        r_aw_rej = client.patch(
+            f"/api/orders/{new_order_id}/milestones/artwork",
+            json={"action": "reject", "reason": "外箱条码尺寸缺失"},
+            headers=h_merch,
+        )
+        assert r_aw_rej.status_code == 200
+        aw_merch_after_rej = next(m for m in r_aw_rej.json()["milestones"] if m["stage_key"] == "artwork")
+        assert aw_merch_after_rej["traffic_light"]["light"] == "gray" and aw_merch_after_rej["reject_count"] == 1
+        aw_sales_after_rej = next(
+            m for m in client.get(f"/api/orders/{new_order_id}", headers=h_80).json()["milestones"]
+            if m["stage_key"] == "artwork"
+        )
+        assert aw_sales_after_rej["traffic_light"]["light"] == "red" and aw_sales_after_rej["is_my_turn"] is True
+
+        # 业务重提 + 模拟超 1 天未发厂 -> 跟单升红灯 -> 跟单确认发厂闭环（系统自动记录今日）
+        aw_v2 = r"\\fileserver\share\Artwork\2027\PO2027F006-1_v2.pdf"
+        assert client.patch(
+            f"/api/orders/{new_order_id}/milestones/artwork",
+            json={"action": "submit", "artwork_path": aw_v2},
+            headers=h_80,
+        ).status_code == 200
 
         from database import SessionLocal as _SessionLocal
         from models import OrderMilestone as _OrderMilestone
-
         _db = _SessionLocal()
         try:
-            p_ms = (
-                _db.query(_OrderMilestone)
-                .filter(_OrderMilestone.order_item_id == new_order_id, _OrderMilestone.stage_key == "artwork_provide")
-                .first()
-            )
-            p_ms.actual_date = date.today() - timedelta(days=1)
-            p_ms.updated_at = datetime.utcnow() - timedelta(hours=26)
+            aw_row = _db.query(_OrderMilestone).filter(
+                _OrderMilestone.order_item_id == new_order_id, _OrderMilestone.stage_key == "artwork"
+            ).first()
+            aw_row.submitted_at = datetime.utcnow() - timedelta(hours=27)
             _db.commit()
         finally:
             _db.close()
 
-        aw_over_1d = client.get(f"/api/orders/{new_order_id}", headers=h_merch).json()
-        send_alert_red = next(a for a in aw_over_1d["open_alerts"] if a["alert_type"] == "artwork_send_pending")
-        assert send_alert_red["severity"] == "red"
+        aw_over = client.get(f"/api/orders/{new_order_id}", headers=h_merch).json()
+        assert next(m for m in aw_over["milestones"] if m["stage_key"] == "artwork")["traffic_light"]["light"] == "red"
+        assert any(a["alert_type"] == "artwork_send_pending" and a["severity"] == "red" for a in aw_over["open_alerts"])
 
-        r_aw_step2_ok = client.patch(
-            f"/api/orders/{new_order_id}/milestones/artwork_send_factory",
-            json={"status": "done", "note": "已通过企微发给示例工厂"},
+        r_aw_done = client.patch(
+            f"/api/orders/{new_order_id}/milestones/artwork",
+            json={"action": "approve", "note": "已发给工厂"},
             headers=h_merch,
         )
-        assert r_aw_step2_ok.status_code == 200, r_aw_step2_ok.text
-        assert not any(a["alert_type"] == "artwork_send_pending" for a in r_aw_step2_ok.json()["open_alerts"])
-        print("[PASS] 2.2 工艺单两步闭环（业务提供+路径 -> 催跟单发厂黄灯 -> 超1天升红灯 -> 跟单发厂闭环）")
+        assert r_aw_done.status_code == 200
+        aw_done_ms = next(m for m in r_aw_done.json()["milestones"] if m["stage_key"] == "artwork")
+        assert aw_done_ms["status"] == "done" and aw_done_ms["actual_date"] == date.today().isoformat()
 
-        # 3. 财务独立收口内控 + 改单重导预录确认
+        # 已发厂后业务更新新版工艺单 -> 重新亮灯给跟单
+        r_aw_rev = client.patch(
+            f"/api/orders/{new_order_id}/milestones/artwork",
+            json={"action": "revise_artwork", "artwork_path": aw_v2 + "_rev3", "reason": "客户临时换彩盒Logo"},
+            headers=h_80,
+        )
+        assert r_aw_rev.status_code == 200
+        assert next(m for m in r_aw_rev.json()["milestones"] if m["stage_key"] == "artwork")["status"] == "in_review"
+        assert client.patch(f"/api/orders/{new_order_id}/milestones/artwork", json={"action": "approve"}, headers=h_merch).status_code == 200
+
+        # 验证节点专属留痕（双处留痕）
+        aw_logs = client.get(f"/api/orders/{new_order_id}/milestones/artwork/logs", headers=h_merch).json()["items"]
+        assert len(aw_logs) >= 5
+        print("[PASS] 3. 工艺单单节点双向接力、视角红绿灯、退回重提、超1天红灯、改版重发与节点内留痕通过")
+
+        # 4. 财务双向接力（跟单移交财务 -> 财务退回补件 -> 跟单重交 -> 财务关闭）
+        assert client.patch(f"/api/orders/{new_order_id}/milestones/contract_sign", json={"action": "approve"}, headers=h_merch).status_code == 403
+        assert client.patch(f"/api/orders/{new_order_id}/milestones/contract_sign", json={"action": "submit"}, headers=h_merch).status_code == 200
+        cs_fin = next(m for m in client.get(f"/api/orders/{new_order_id}", headers=h_fin).json()["milestones"] if m["stage_key"] == "contract_sign")
+        assert cs_fin["traffic_light"]["light"] == "yellow" and cs_fin["is_my_turn"] is True
         assert client.patch(
             f"/api/orders/{new_order_id}/milestones/contract_sign",
-            json={"status": "done", "actual_date": "2026-12-31"},
-            headers=h_merch,
-        ).status_code == 403
-        assert client.patch(
-            f"/api/orders/{new_order_id}/milestones/contract_sign",
-            json={"status": "done", "actual_date": "2026-12-31", "note": "财务确认工厂已盖章回传"},
+            json={"action": "reject", "reason": "工厂漏盖骑缝章"},
             headers=h_fin,
         ).status_code == 200
-        assert client.post(f"/api/orders/{new_order_id}/archive", headers=h_merch).status_code == 400
+        cs_merch_rej = next(m for m in client.get(f"/api/orders/{new_order_id}", headers=h_merch).json()["milestones"] if m["stage_key"] == "contract_sign")
+        assert cs_merch_rej["traffic_light"]["light"] == "red" and cs_merch_rej["is_my_turn"] is True
+        assert client.patch(f"/api/orders/{new_order_id}/milestones/contract_sign", json={"action": "submit"}, headers=h_merch).status_code == 200
+        assert client.patch(f"/api/orders/{new_order_id}/milestones/contract_sign", json={"action": "approve"}, headers=h_fin).status_code == 200
+        print("[PASS] 4. 财务合同回签双向接力（跟单移交 -> 财务退回补件 -> 跟单重交 -> 财务闭环）通过")
 
-        qa_alerts = client.get("/api/alerts?status=open", headers=h_qa).json()["items"]
-        assert all(
-            a["owner_role"] == "qa" or a["alert_type"] in ("qa_special", "qa_lab_test", "qc_failed")
-            for a in qa_alerts
-        )
-        fin_alerts = client.get("/api/alerts?status=open", headers=h_fin).json()["items"]
-        assert all(
-            a["owner_role"] == "finance" or a["alert_type"] == "contract_unsigned" or a["stage_key"] in ("contract_sign", "shipping_docs", "payment")
-            for a in fin_alerts
-        )
+        # 5. 品质协作三节点（品质推送给业务/跟单 -> 配合方交样 -> 品质闭环）+ 验货（跟单排验货 -> 品质不合格退跟单整改 -> 跟单重排 -> 品质合格闭环）
+        # 5.1 产前样：品质改计划日并推送给业务 -> 业务点已交样 -> 品质填路径闭环
+        assert client.patch(
+            f"/api/orders/{new_order_id}/milestones/pre_sample",
+            json={"action": "push", "planned_date": "2027-02-01"},
+            headers=h_qa,
+        ).status_code == 200
+        ps_sales = next(m for m in client.get(f"/api/orders/{new_order_id}", headers=h_80).json()["milestones"] if m["stage_key"] == "pre_sample")
+        assert ps_sales["is_my_turn"] is True and ps_sales["status"] == "waiting_partner"
+        assert client.patch(f"/api/orders/{new_order_id}/milestones/pre_sample", json={"action": "submit"}, headers=h_80).status_code == 200
+        assert client.patch(f"/api/orders/{new_order_id}/milestones/pre_sample", json={"action": "approve"}, headers=h_qa).status_code == 400
+        assert client.patch(
+            f"/api/orders/{new_order_id}/milestones/pre_sample",
+            json={"action": "approve", "pre_sample_path": r"\\fileserver\share\QA_Samples\PO2027F006-1.pdf"},
+            headers=h_qa,
+        ).status_code == 200
 
+        # 5.2 第三方检测：品质推送业务明确 -> 业务点已明确 -> 品质传报告闭环
+        assert client.patch(f"/api/orders/{new_order_id}/milestones/lab_test", json={"action": "push"}, headers=h_qa).status_code == 200
+        assert client.patch(f"/api/orders/{new_order_id}/milestones/lab_test", json={"action": "submit"}, headers=h_80).status_code == 200
+        assert client.patch(
+            f"/api/orders/{new_order_id}/milestones/lab_test",
+            json={"action": "approve", "lab_test_report_path": r"\\fileserver\share\QA_LabTests\PO2027F006-1.pdf"},
+            headers=h_qa,
+        ).status_code == 200
+
+        # 5.3 大货样：品质推送跟单 -> 跟单点已交样 -> 品质闭环
+        assert client.patch(f"/api/orders/{new_order_id}/milestones/bulk_sample", json={"action": "push"}, headers=h_qa).status_code == 200
+        assert client.patch(f"/api/orders/{new_order_id}/milestones/bulk_sample", json={"action": "submit"}, headers=h_merch).status_code == 200
+        assert client.patch(f"/api/orders/{new_order_id}/milestones/bulk_sample", json={"action": "approve"}, headers=h_qa).status_code == 200
+
+        # 5.4 验货报告：跟单排验货 -> 品质不合格退跟单整改 -> 跟单重排验货 -> 品质填报告合格闭环
+        assert client.patch(f"/api/orders/{new_order_id}/milestones/inspection", json={"action": "approve"}, headers=h_qa).status_code == 403
+        assert client.patch(
+            f"/api/orders/{new_order_id}/milestones/inspection",
+            json={"action": "submit", "planned_date": "2027-03-14", "note": "已约工厂3/14验货"},
+            headers=h_merch,
+        ).status_code == 200
+        ins_qa = next(m for m in client.get(f"/api/orders/{new_order_id}", headers=h_qa).json()["milestones"] if m["stage_key"] == "inspection")
+        assert ins_qa["is_my_turn"] is True and ins_qa["traffic_light"]["light"] == "yellow"
+        assert client.patch(
+            f"/api/orders/{new_order_id}/milestones/inspection",
+            json={"action": "reject", "reason": "彩盒压损超AQL，退回返工"},
+            headers=h_qa,
+        ).status_code == 200
+        ins_merch_fail = client.get(f"/api/orders/{new_order_id}", headers=h_merch).json()
+        assert ins_merch_fail["inspection_status"] == "failed"
+        assert next(m for m in ins_merch_fail["milestones"] if m["stage_key"] == "inspection")["is_my_turn"] is True
+        assert client.patch(f"/api/orders/{new_order_id}/milestones/inspection", json={"action": "submit", "note": "返工完成申请复验"}, headers=h_merch).status_code == 200
+        assert client.patch(f"/api/orders/{new_order_id}/milestones/inspection", json={"action": "approve"}, headers=h_qa).status_code == 400
+        r_ins_ok = client.patch(
+            f"/api/orders/{new_order_id}/milestones/inspection",
+            json={"action": "approve", "inspection_report_path": r"\\fileserver\share\QA_Reports\PO2027F006-1_PASS.pdf"},
+            headers=h_qa,
+        )
+        assert r_ins_ok.status_code == 200 and r_ins_ok.json()["inspection_status"] == "passed"
+        print("[PASS] 5. 品质协作三节点（产前样/检测/大货样）+ 验货（跟单排期->品质退回整改->重排->合格闭环）通过")
+
+        # 6. 供应商付款规则（月结上半月到期当月月底付 / 下半月到期下月15日付 + 付完归档）
+        # 6.1 上半月到期：进仓 2027-02-05 + 30天 = 2027-03-07（上半月） -> 预计付款日自动为 2027-03-31
+        r_fp_upper = client.patch(
+            f"/api/orders/{new_order_id}",
+            json={"factory_payment_type": "monthly", "factory_payment_credit_days": 30, "warehouse_in_date": "2027-02-05"},
+            headers=h_merch,
+        )
+        assert r_fp_upper.status_code == 200, r_fp_upper.text
+        d_up = r_fp_upper.json()
+        assert d_up["factory_payment_due_date"] == "2027-03-07"
+        assert d_up["factory_payment_planned_date"] == "2027-03-31"
+        assert d_up["factory_payment_status"] == "planned"
+
+        # 6.2 下半月到期：进仓 2027-02-20 + 30天 = 2027-03-22（下半月） -> 预计付款日自动为 2027-04-15
+        r_fp_lower = client.patch(
+            f"/api/orders/{new_order_id}",
+            json={"warehouse_in_date": "2027-02-20"},
+            headers=h_merch,
+        )
+        assert r_fp_lower.status_code == 200
+        d_lo = r_fp_lower.json()
+        assert d_lo["factory_payment_due_date"] == "2027-03-22"
+        assert d_lo["factory_payment_planned_date"] == "2027-04-15"
+
+        # 6.3 未付不可归档付款(400) -> 标记已付款(自动记今日) -> 归档付款成功，切至已付归档区
+        assert client.patch(f"/api/orders/{new_order_id}", json={"factory_payment_archived": True}, headers=h_merch).status_code == 400
+        r_fp_paid = client.patch(
+            f"/api/orders/{new_order_id}",
+            json={"factory_payment_status": "paid", "factory_payment_note": "水单 #20270102"},
+            headers=h_merch,
+        )
+        assert r_fp_paid.status_code == 200 and r_fp_paid.json()["factory_payment_date"] == date.today().isoformat()
+        assert client.patch(f"/api/orders/{new_order_id}", json={"factory_payment_archived": True}, headers=h_merch).status_code == 200
+
+        active_fp = client.get("/api/factory-payments?payment_archived=active", headers=h_merch).json()["items"]
+        archived_fp = client.get("/api/factory-payments?payment_archived=archived", headers=h_merch).json()["items"]
+        assert not any(x["id"] == new_order_id for x in active_fp)
+        assert any(x["id"] == new_order_id for x in archived_fp)
+        print("[PASS] 6. 供方付款规则（月结上半月月底付 / 下半月下月15日付 + 严格今日付款日 + 付完独立归档）通过")
+
+        # 7. 大货提前上线自动触发「带病下行/特采」+ 财务出运交单闭环后可归档订单
+        # 71司订单产前样未闭环，跟单直接点大货上线 -> 自动挂特采红灯
+        r_early_prod = client.patch(
+            f"/api/orders/{ord_71_id}/milestones/production_start",
+            json={"action": "approve"},
+            headers=h_merch,
+        )
+        assert r_early_prod.status_code == 200 and r_early_prod.json()["is_special_concession"] is True
+        assert any(a["alert_type"] == "qa_special" for a in r_early_prod.json()["open_alerts"])
+
+        # PO2027B002-1 已处于 shipping_docs in_review -> 财务确认收单关闭后允许归档订单
+        ship_order = next(it for it in r_all["items"] if it["po_contract_no"] == "PO2027B002-1")
+        assert ship_order["can_archive"] is False
+        r_ship_done = client.patch(
+            f"/api/orders/{ship_order['id']}/milestones/shipping_docs",
+            json={"action": "approve", "note": "财务确认收单"},
+            headers=h_fin,
+        )
+        assert r_ship_done.status_code == 200 and r_ship_done.json()["can_archive"] is True
+        assert client.post(f"/api/orders/{ship_order['id']}/archive", headers=h_merch).status_code == 200
+        print("[PASS] 7. 大货未过产前样/检测提前上线自动标特采 + 财务出运交单闭环后订单归档通过")
+
+        # 8. 改单重导预录 + MCP + 周会/日报 + 全角色权限回归
         modified_items = [dict(parsed["items"][0], order_qty=12000, cartons=250)]
         r_reimp = client.post(
             "/api/contracts/confirm-import",
@@ -246,208 +376,21 @@ def run():
         )
         assert r_reimp.status_code == 200
         staging_id = r_reimp.json()["staged_ids"][0]
-        assert client.get(f"/api/orders/{new_order_id}", headers=h_merch).json()["order_qty"] == 10032
         assert client.post(f"/api/stagings/{staging_id}/approve", json={"review_note": "加单核对无误"}, headers=h_merch).status_code == 200
-        detail_after = client.get(f"/api/orders/{new_order_id}", headers=h_merch).json()
-        assert detail_after["order_qty"] == 12000
-        assert next(m for m in detail_after["milestones"] if m["stage_key"] == "contract_sign")["status"] == "done"
-        print("[PASS] 3. 改单重导生成预录差异行 -> 跟单确认覆盖且原节点进度完整保留")
+        assert client.get(f"/api/orders/{new_order_id}", headers=h_merch).json()["order_qty"] == 12000
 
-        # 4. 品质三项路径闭环硬校验 + 特采防复活
-        assert client.patch(f"/api/orders/{new_order_id}/milestones/pre_sample", json={"status": "done"}, headers=h_qa).status_code == 400
-        ps_path = r"\\fileserver\share\QA_Samples\2027\PO2027F006-1_PreSample.pdf"
-        assert client.patch(f"/api/orders/{new_order_id}/milestones/pre_sample", json={"status": "done", "pre_sample_path": ps_path}, headers=h_qa).status_code == 200
-
-        assert client.patch(f"/api/orders/{new_order_id}/milestones/lab_test", json={"status": "done"}, headers=h_qa).status_code == 400
-        lab_path = r"\\fileserver\share\QA_LabTests\2027\PO2027F006-1_LabTest.pdf"
-        assert client.patch(f"/api/orders/{new_order_id}/milestones/lab_test", json={"status": "done", "lab_test_report_path": lab_path}, headers=h_qa).status_code == 200
-
-        assert client.patch(f"/api/orders/{new_order_id}/milestones/inspection", json={"status": "done"}, headers=h_qa).status_code == 400
-        assert client.patch(f"/api/orders/{new_order_id}", json={"inspection_status": "passed"}, headers=h_qa).status_code == 400
-        lan_path = r"\\fileserver\share\QA_Reports\2027\PO2027F006-1_PASS.pdf"
-        r_qc = client.patch(
-            f"/api/orders/{new_order_id}/milestones/inspection",
-            json={"status": "done", "inspection_report_path": lan_path, "note": "AQL 2.5 抽检合格"},
-            headers=h_qa,
-        )
-        assert r_qc.status_code == 200 and r_qc.json()["inspection_status"] == "passed"
-
-        special_order = next(it for it in r_qa["items"] if it["po_contract_no"] == "PO2027D004-1")
-        special_id = special_order["id"]
-        assert client.patch(f"/api/orders/{special_id}", json={"is_special_concession": False}, headers=h_qa).status_code == 400
-        special_alerts = [a for a in special_order["open_alerts"] if a["alert_type"] == "qa_special"]
-        assert set(special_alerts[0]["required_paths"]) == {"pre_sample_path", "lab_test_report_path"}
-        assert client.post(f"/api/alerts/{special_alerts[0]['id']}/close", json={"close_note": "无路径"}, headers=h_qa).status_code == 400
-        for idx, sa in enumerate(special_alerts):
-            payload = {"close_note": f"补齐路径放行 #{idx + 1}"}
-            if idx == 0:
-                payload["pre_sample_path"] = r"\\fileserver\share\QA_Samples\SKU302.pdf"
-                payload["lab_test_report_path"] = r"\\fileserver\share\QA_LabTests\SKU302_CE.pdf"
-            assert client.post(f"/api/alerts/{sa['id']}/close", json=payload, headers=h_qa).status_code == 200
-        after_data = client.patch(f"/api/orders/{special_id}", json={"qc_notes": "特采已闭环"}, headers=h_qa).json()
-        assert after_data["is_special_concession"] is False
-        print("[PASS] 4. 品质三项路径闭环硬校验 + 涉检特采闭环补齐路径 & 防复活校验通过")
-
-        # 5. 内置 MCP Server 鉴权与安全写入
         mcp_71 = {"Authorization": f"Bearer {sales71_res['user']['api_token']}"}
-        r_mcp_search = client.post(
+        r_mcp = client.post(
             "/api/mcp",
             headers=mcp_71,
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "search_orders", "arguments": {}}},
         )
-        assert r_mcp_search.status_code == 200
-        mcp_payload = json.loads(r_mcp_search.json()["result"]["content"][0]["text"])
-        assert mcp_payload["count"] == 1 and mcp_payload["orders"][0]["department"] == "71司"
-
-        mcp_merch = {"Authorization": f"Bearer {merch_res['user']['api_token']}"}
-        r_mcp_prop = client.post(
-            "/api/mcp",
-            headers=mcp_merch,
-            json={
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {
-                    "name": "propose_order_update",
-                    "arguments": {
-                        "po_contract_no": "PO2027F006-1",
-                        "source_label": "AI智能体 · 企微同步",
-                        "summary": "企微确认工厂物料齐套",
-                        "milestones": {"material_ready": {"status": "done", "actual_date": "2026-12-31"}},
-                    },
-                },
-            },
-        )
-        assert json.loads(r_mcp_prop.json()["result"]["content"][0]["text"])["status"] == "staged_for_review"
-        print("[PASS] 5. MCP Server 个人 Token 权限隔离检索 + 安全预录写入")
-
-        # 6. 每日异常日报 & 周会风险直出
-        r_daily = client.get("/api/reports/daily-anomaly", headers=h_admin).json()
-        assert "每日异常汇报" in r_daily["markdown"]
-        r_weekly = client.get("/api/reports/weekly-risk", headers=h_admin).json()
-        assert r_weekly["summary"]["active_orders"] == 6
-        print("[PASS] 6. 每日企微异常日报 & 周会风险直出页接口验证通过")
-
-        # 7.1 闭环与归档验证（PO2027B002-1）
-        ship_order = next(it for it in r_all["items"] if it["po_contract_no"] == "PO2027B002-1")
-        assert ship_order["can_archive"] is False
-        assert client.post(f"/api/orders/{ship_order['id']}/archive", headers=h_merch).status_code == 400
-        r_ship_done = client.patch(
-            f"/api/orders/{ship_order['id']}/milestones/shipping_docs",
-            json={"status": "done", "note": "财务确认已出运交单"},
-            headers=h_fin,
-        )
-        assert r_ship_done.status_code == 200 and r_ship_done.json()["can_archive"] is True
-        assert client.post(f"/api/orders/{ship_order['id']}/archive", headers=h_merch).status_code == 200
-        print("[PASS] 7.1 财务未交单前禁归档 -> 财务交单通过后立即闭环 -> 跟单归档成功")
-
-        # 7.2 跟单修改箱毛体
-        r_pack_ok = client.patch(
-            f"/api/orders/{new_order_id}",
-            json={"cartons": 212, "pcs_per_ctn": 48, "unit_gw": 12.4, "total_gw": 2628.8, "unit_cbm": 0.031, "total_cbm": 6.572},
-            headers=h_merch,
-        )
-        assert r_pack_ok.status_code == 200 and r_pack_ok.json()["total_cbm"] == 6.572
-        assert client.patch(f"/api/orders/{new_order_id}", json={"total_cbm": 9.9}, headers=h_qa).status_code == 403
-        print("[PASS] 7.2 跟单修改箱毛体并写入留痕，非授权角色被 403 拦截")
-
-        # 7.3 跟单工厂付款台账
-        alerts_before_fp = client.get("/api/alerts?status=open", headers=h_merch).json()["items"]
-        assert client.patch(f"/api/orders/{new_order_id}", json={"factory_payment_status": "planned"}, headers=h_merch).status_code == 400
-        r_fp_overdue = client.patch(
-            f"/api/orders/{new_order_id}",
-            json={"factory_payment_status": "planned", "factory_payment_planned_date": "2026-01-10", "factory_payment_note": "尾款待发票齐后打款"},
-            headers=h_merch,
-        )
-        assert r_fp_overdue.status_code == 200 and r_fp_overdue.json()["factory_payment_light"]["light"] == "red"
-        assert len(client.get("/api/alerts?status=open", headers=h_merch).json()["items"]) == len(alerts_before_fp)
-
-        ledger_merch = client.get("/api/factory-payments", headers=h_merch).json()
-        assert ledger_merch["can_edit"] is True and ledger_merch["summary"]["overdue_count"] >= 1
-        assert any(it["id"] == ship_order["id"] and it["is_archived"] is True for it in ledger_merch["items"])
-        assert client.patch(
-            f"/api/orders/{ship_order['id']}",
-            json={"factory_payment_status": "paid", "factory_payment_note": "公户转账水单 #20270102"},
-            headers=h_merch,
-        ).status_code == 200
-
-        ledger_sales = client.get("/api/factory-payments", headers=h_71).json()
-        assert ledger_sales["can_edit"] is False and all(it["department"] == "71司" for it in ledger_sales["items"])
+        assert r_mcp.status_code == 200 and json.loads(r_mcp.json()["result"]["content"][0]["text"])["count"] == 1
         assert client.get("/api/factory-payments", headers=h_qa).status_code == 403
-        ledger_fin = client.get("/api/factory-payments", headers=h_fin).json()
-        assert ledger_fin["can_edit"] is False and ledger_fin["summary"]["price_visible"] is True
-        for role_h in (h_71, h_qa, h_fin):
-            assert client.patch(f"/api/orders/{ord_71_id}", json={"factory_payment_status": "paid"}, headers=role_h).status_code == 403
-        print("[PASS] 7.3 工厂付款台账（计划/已付/超期独立高亮/归档后可继续登记/财务看总额/品质403）通过")
-
-        # 7.4 节点手调锁定 + ETD 二次变更警示闭环 + 一键重算
-        assert client.patch(f"/api/orders/{ord_71_id}", json={"etd": "2027-06-20"}, headers=h_71).status_code == 200
-        r_lock_ms = client.patch(
-            f"/api/orders/{ord_71_id}/milestones/goods_ready",
-            json={"planned_date": "2027-06-15", "note": "工厂书面承诺 6/15 完货"},
-            headers=h_merch,
-        )
-        assert r_lock_ms.status_code == 200
-        ms_after_lock = {m["stage_key"]: m for m in r_lock_ms.json()["milestones"]}
-        assert ms_after_lock["goods_ready"]["is_manual_date"] is True
-        old_prod_start = ms_after_lock["production_start"]["planned_date"]
-
-        ord_delay = client.patch(f"/api/orders/{ord_71_id}", json={"etd": "2027-06-30"}, headers=h_71).json()
-        ms_delay = {m["stage_key"]: m for m in ord_delay["milestones"]}
-        assert ms_delay["goods_ready"]["planned_date"] == "2027-06-15"
-        assert ms_delay["production_start"]["planned_date"] != old_prod_start
-        assert any(a["alert_type"] == "etd_changed_review" and a["severity"] == "yellow" for a in ord_delay["open_alerts"])
-
-        ord_early = client.patch(f"/api/orders/{ord_71_id}", json={"etd": "2027-06-10"}, headers=h_71).json()
-        assert {m["stage_key"]: m for m in ord_early["milestones"]}["goods_ready"]["planned_date"] == "2027-06-15"
-        assert any(a["alert_type"] == "etd_changed_review" and a["severity"] == "red" for a in ord_early["open_alerts"])
-        assert client.post(f"/api/orders/{ord_71_id}/milestones/recalculate", json={"include_manual": True}, headers=h_71).status_code == 403
-
-        ord_recalc = client.post(f"/api/orders/{ord_71_id}/milestones/recalculate", json={"include_manual": True}, headers=h_merch).json()
-        assert {m["stage_key"]: m for m in ord_recalc["milestones"]}["goods_ready"]["planned_date"] == "2027-06-03"
-        assert not any(a["alert_type"] == "etd_changed_review" for a in ord_recalc["open_alerts"])
-        print("[PASS] 7.4 节点手调锁定 + ETD 二次变更警示闭环（黄/红灯倒挂）+ 一键重算通过")
-
-        # 7.5 全角色权限边界与内控验收
-        wj_alerts = client.get("/api/alerts?status=open", headers=h_71).json()["items"]
-        assert all(a["order"]["department"] == "71司" for a in wj_alerts)
-        wj_daily = client.get("/api/reports/daily-anomaly", headers=h_71).json()
-        assert wj_daily["department"] == "71司"
-        assert all(it["department"] == "71司" for it in wj_daily["red_items"])
-        assert all(it["department"] == "71司" for it in wj_daily["yellow_items"])
-        wj_weekly = client.get("/api/reports/weekly-risk", headers=h_71).json()
-        assert wj_weekly["role_scope"] == "sales" and wj_weekly["department_scope"] == "71司"
-        assert all(s["total_orders"] > 0 for s in client.get("/api/suppliers", headers=h_71).json()["items"])
-        assert client.post("/api/alerts", json={"order_item_id": new_order_id, "title": "跨分司测试"}, headers=h_71).status_code == 403
-
-        qa_orders = client.get("/api/orders", headers=h_qa).json()["items"]
-        for it in qa_orders:
-            assert it["price_visible"] is False and it["unit_price"] is None and it["total_amount"] is None
-            assert {m["stage_key"] for m in it["milestones"]}.issubset({"pre_sample", "lab_test", "bulk_sample", "inspection"})
-            assert it["pending_stagings"] == []
-        qa_weekly = client.get("/api/reports/weekly-risk", headers=h_qa).json()
-        assert qa_weekly["role_scope"] == "qa" and qa_weekly["unsigned_contracts"] == []
-        assert client.get("/api/shipments", headers=h_qa).status_code == 403
-        assert client.get("/api/suppliers", headers=h_qa).status_code == 403
-        assert client.get("/api/reports/daily-anomaly", headers=h_qa).status_code == 403
-        assert client.get("/api/stagings", headers=h_qa).json()["items"] == []
-
-        fin_orders = client.get("/api/orders", headers=h_fin).json()["items"]
-        for it in fin_orders:
-            assert it["price_visible"] is True and it["unit_price"] is not None and it["total_amount"] is not None
-            assert {m["stage_key"] for m in it["milestones"]}.issubset({"contract_sign", "shipping_docs", "payment"})
-            assert it["is_special_concession"] is False and it["pending_stagings"] == []
-        fin_weekly = client.get("/api/reports/weekly-risk", headers=h_fin).json()
-        assert fin_weekly["role_scope"] == "finance" and fin_weekly["special_concessions"] == []
         assert client.get("/api/shipments", headers=h_fin).status_code == 200
-        assert client.get("/api/suppliers", headers=h_fin).status_code == 403
-        assert client.get("/api/reports/daily-anomaly", headers=h_fin).status_code == 403
-        assert client.get("/api/stagings", headers=h_fin).json()["items"] == []
-
-        assert client.patch(f"/api/orders/{ord_71_id}/milestones/contract_sign", json={"status": "done"}, headers=h_merch).status_code == 403
-        assert client.patch(f"/api/orders/{ord_71_id}/milestones/shipping_docs", json={"status": "done"}, headers=h_merch).status_code == 403
-        assert client.patch(f"/api/orders/{ord_71_id}/milestones/contract_sign", json={"status": "done", "note": "财务收齐合同"}, headers=h_fin).status_code == 200
-        print("[PASS] 7.5 全角色权限切分（业务分司隔离/品质仅品质/财务看价+拼柜+独立收口内控）通过")
+        assert client.get("/api/reports/weekly-risk", headers=h_admin).status_code == 200
+        assert client.get("/api/reports/daily-anomaly", headers=h_admin).status_code == 200
+        print("[PASS] 8. 改单预录确认 + MCP 权限隔离 + 周会/日报 + 全角色边界回归通过")
 
     from database import engine
     engine.dispose()

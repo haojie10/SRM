@@ -113,7 +113,7 @@ export const AlertsCenterView: React.FC<{
 
   const handleConfirmArtworkSent = async (orderId: number) => {
     try {
-      await api.updateMilestone(orderId, 'artwork_send_factory', { status: 'done' })
+      await api.updateMilestone(orderId, 'artwork', { action: 'approve' })
       onToast('已确认工艺单发送工厂，警示已自动闭环')
       load()
     } catch (e: any) {
@@ -234,6 +234,19 @@ export const AlertsCenterView: React.FC<{
                       ) : (
                         <span className="shrink-0 text-[11px] px-2.5 py-1.5 rounded-lg bg-amber-100/80 text-amber-800 border border-amber-200 font-medium">
                           待跟单发送工厂闭环
+                        </span>
+                      )
+                    ) : a.alert_type === 'handoff_pending' || a.alert_type === 'milestone_rejected' ? (
+                      a.order ? (
+                        <button
+                          onClick={() => onSelectOrder(a.order!.id)}
+                          className="shrink-0 text-xs px-3 py-1.5 rounded-lg border border-[#EA5504]/40 text-[#EA5504] hover:bg-[#FFF3EC] font-medium"
+                        >
+                          前往节点处理
+                        </button>
+                      ) : (
+                        <span className="shrink-0 text-[11px] px-2.5 py-1.5 rounded-lg bg-amber-100/80 text-amber-800 border border-amber-200 font-medium">
+                          请到对应节点处理闭环
                         </span>
                       )
                     ) : a.alert_type === 'etd_changed_review' ? (

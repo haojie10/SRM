@@ -71,6 +71,8 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
+  getMilestoneLogs: (id: number, stageKey: string) =>
+    apiRequest(`/api/orders/${id}/milestones/${stageKey}/logs`),
   recalculateMilestones: (id: number, include_manual = true, note = '') =>
     apiRequest(`/api/orders/${id}/milestones/recalculate`, {
       method: 'POST',

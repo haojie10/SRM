@@ -42,8 +42,8 @@ QA_ALERT_STAGE_KEYS = {
 }
 QA_ALERT_TYPES = {"qa_special", "qa_lab_test", "qc_failed"}
 
-FINANCE_STAGE_KEYS = {"contract_sign", "shipping_docs", "payment"}
-FINANCE_ALERT_STAGE_KEYS = {"contract_sign", "shipping_docs", "payment"}
+FINANCE_STAGE_KEYS = {"contract_sign", "shipping_docs"}
+FINANCE_ALERT_STAGE_KEYS = {"contract_sign", "shipping_docs"}
 FINANCE_ALERT_TYPES = {"contract_unsigned"}
 
 # 不同角色可编辑的主订单字段白名单（字段级权限）
@@ -56,8 +56,10 @@ ROLE_EDITABLE_FIELDS = {
         "pcs_per_ctn", "cartons", "unit_gw", "total_gw", "unit_cbm", "total_cbm",
         "unit_price", "total_amount", "payment_term", "port_of_loading",
         "shipment_no", "remarks", "is_archived",
-        "factory_payment_status", "factory_payment_planned_date",
-        "factory_payment_date", "factory_payment_note",
+        "factory_payment_type", "factory_payment_credit_days", "warehouse_in_date",
+        "factory_payment_due_date", "factory_deposit_paid", "factory_deposit_date",
+        "factory_deposit_amount", "factory_payment_status", "factory_payment_planned_date",
+        "factory_payment_date", "factory_payment_note", "factory_payment_archived",
     },
     "merchandiser": {
         "department", "customer_name", "supplier_name", "factory_code", "customer_po",
@@ -65,8 +67,10 @@ ROLE_EDITABLE_FIELDS = {
         "artwork_plan_date", "order_qty", "pcs_per_ctn", "cartons", "unit_gw",
         "total_gw", "unit_cbm", "total_cbm", "unit_price", "total_amount",
         "payment_term", "port_of_loading", "shipment_no", "remarks", "is_archived",
-        "factory_payment_status", "factory_payment_planned_date",
-        "factory_payment_date", "factory_payment_note",
+        "factory_payment_type", "factory_payment_credit_days", "warehouse_in_date",
+        "factory_payment_due_date", "factory_deposit_paid", "factory_deposit_date",
+        "factory_deposit_amount", "factory_payment_status", "factory_payment_planned_date",
+        "factory_payment_date", "factory_payment_note", "factory_payment_archived",
     },
     "qa": {
         "pre_contract_audit_result", "pre_sample_path", "requires_lab_test",

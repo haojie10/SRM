@@ -50,10 +50,18 @@ FIELD_LABELS = {
     "inspection_report_path": "验货报告路径",
     "shipment_no": "出运编号",
     "invoice_status": "发票状态",
+    "factory_payment_type": "付款方式类型",
+    "factory_payment_credit_days": "月结账期天数",
+    "warehouse_in_date": "进仓日期",
+    "factory_payment_due_date": "账期到期日",
+    "factory_deposit_paid": "定金已付",
+    "factory_deposit_date": "定金实付日",
+    "factory_deposit_amount": "定金金额",
     "factory_payment_status": "工厂付款状态",
     "factory_payment_planned_date": "计划付款日期",
     "factory_payment_date": "实际付款日期",
     "factory_payment_note": "工厂付款备注",
+    "factory_payment_archived": "付款归档状态",
     "remarks": "备注",
 }
 
@@ -63,6 +71,9 @@ DATE_FIELDS = {
     "factory_delivery_date",
     "artwork_plan_date",
     "payment_date",
+    "warehouse_in_date",
+    "factory_payment_due_date",
+    "factory_deposit_date",
     "factory_payment_planned_date",
     "factory_payment_date",
 }
@@ -214,6 +225,7 @@ def approve_staging(db: Session, staging: PendingStaging, reviewer: User, review
                 db.add(
                     AuditLog(
                         order_item_id=order.id,
+                        stage_key=ms.stage_key,
                         actor_name=reviewer.full_name,
                         actor_role=reviewer.role,
                         source=staging.source_type,

@@ -165,10 +165,12 @@ def _exec_tool(name: str, args: dict[str, Any], user: User, db: Session) -> Any:
                 "stage_key": ms.stage_key,
                 "stage_name": ms.stage_name,
                 "owner_name": ms.owner_name,
+                "holder_role": ms.holder_role,
+                "holder_name": ms.holder_name,
                 "planned_date": ms.planned_date.isoformat() if ms.planned_date else None,
                 "actual_date": ms.actual_date.isoformat() if ms.actual_date else None,
                 "status": ms.status,
-                "traffic_light": compute_milestone_traffic_light(ms),
+                "traffic_light": compute_milestone_traffic_light(ms, viewer_role=user.role),
                 "note": ms.note,
             }
             for ms in order.milestones

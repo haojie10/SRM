@@ -1,4 +1,4 @@
-"""节点计划日倒推、红黄绿警示自动扫描与企微每日异常日报引擎"""
+"""10 节点统一跨角色接力状态机、视角红黄绿灯计算、节点计划日倒推与企微每日异常日报引擎"""
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
@@ -17,20 +17,18 @@ from models import (
     User,
 )
 
-# 系统内置标准 12 节点模板（合同回签与出运交单由财务确认；工艺单分“业务提供+路径”与“跟单发工厂”两步）
+# 系统内置标准 10 节点模板（合并工艺单为 1 节点，清理冗余货款结算节点改由独立供方付款台账承接）
 DEFAULT_STAGES = [
     {"key": "contract_sign", "name": "合同回签", "enabled": True, "anchor": "order_date", "offset_days": 3, "owner_role": "finance", "owner_default": "", "sort_order": 1},
-    {"key": "artwork_provide", "name": "工艺单提供", "enabled": True, "anchor": "etd", "offset_days": -40, "owner_role": "sales", "owner_default": "对应业务", "sort_order": 2},
-    {"key": "artwork_send_factory", "name": "工艺单发工厂", "enabled": True, "anchor": "etd", "offset_days": -39, "owner_role": "merchandiser", "owner_default": "", "sort_order": 3},
-    {"key": "pre_sample", "name": "产前样确认", "enabled": True, "anchor": "etd", "offset_days": -35, "owner_role": "qa", "owner_default": "", "sort_order": 4},
-    {"key": "lab_test", "name": "第三方检测", "enabled": True, "anchor": "etd", "offset_days": -30, "owner_role": "qa", "owner_default": "", "sort_order": 5},
-    {"key": "material_ready", "name": "物料齐套", "enabled": True, "anchor": "etd", "offset_days": -30, "owner_role": "merchandiser", "owner_default": "", "sort_order": 6},
-    {"key": "production_start", "name": "大货上线", "enabled": True, "anchor": "etd", "offset_days": -25, "owner_role": "merchandiser", "owner_default": "", "sort_order": 7},
-    {"key": "bulk_sample", "name": "大货样确认", "enabled": True, "anchor": "etd", "offset_days": -12, "owner_role": "qa", "owner_default": "", "sort_order": 8},
-    {"key": "goods_ready", "name": "工厂完货", "enabled": True, "anchor": "etd", "offset_days": -7, "owner_role": "merchandiser", "owner_default": "", "sort_order": 9},
-    {"key": "inspection", "name": "验货报告", "enabled": True, "anchor": "etd", "offset_days": -5, "owner_role": "qa", "owner_default": "", "sort_order": 10},
-    {"key": "shipping_docs", "name": "出运交单", "enabled": True, "anchor": "etd", "offset_days": 3, "owner_role": "finance", "owner_default": "", "sort_order": 11},
-    {"key": "payment", "name": "货款结算", "enabled": True, "anchor": "etd", "offset_days": 15, "owner_role": "finance", "owner_default": "", "sort_order": 12},
+    {"key": "artwork", "name": "工艺单", "enabled": True, "anchor": "etd", "offset_days": -40, "owner_role": "merchandiser", "owner_default": "", "sort_order": 2},
+    {"key": "pre_sample", "name": "产前样", "enabled": True, "anchor": "etd", "offset_days": -35, "owner_role": "qa", "owner_default": "", "sort_order": 3},
+    {"key": "lab_test", "name": "第三方检测", "enabled": True, "anchor": "etd", "offset_days": -30, "owner_role": "qa", "owner_default": "", "sort_order": 4},
+    {"key": "material_ready", "name": "物料齐套", "enabled": True, "anchor": "etd", "offset_days": -30, "owner_role": "merchandiser", "owner_default": "", "sort_order": 5},
+    {"key": "production_start", "name": "大货上线", "enabled": True, "anchor": "etd", "offset_days": -25, "owner_role": "merchandiser", "owner_default": "", "sort_order": 6},
+    {"key": "bulk_sample", "name": "大货样", "enabled": True, "anchor": "etd", "offset_days": -12, "owner_role": "qa", "owner_default": "", "sort_order": 7},
+    {"key": "goods_ready", "name": "工厂完货", "enabled": True, "anchor": "etd", "offset_days": -7, "owner_role": "merchandiser", "owner_default": "", "sort_order": 8},
+    {"key": "inspection", "name": "验货报告", "enabled": True, "anchor": "etd", "offset_days": -5, "owner_role": "qa", "owner_default": "", "sort_order": 9},
+    {"key": "shipping_docs", "name": "出运交单", "enabled": True, "anchor": "etd", "offset_days": 3, "owner_role": "finance", "owner_default": "", "sort_order": 10},
 ]
 
 ROLE_DEFAULT_OWNERS = {
@@ -38,8 +36,154 @@ ROLE_DEFAULT_OWNERS = {
     "supply_manager": "供管经理",
     "qa": "品质(QA)",
     "finance": "财务",
-    "sales": "对应业务",
+    "sales": "业务",
     "admin": "管理层",
+}
+
+ROLE_SHORT_LABELS = {
+    "merchandiser": "跟单",
+    "supply_manager": "供管",
+    "qa": "品质",
+    "finance": "财务",
+    "sales": "业务",
+    "admin": "管理层",
+}
+
+# 10 个节点的跨角色接力配置表（单一真相源）
+STAGE_WORKFLOW: dict[str, dict] = {
+    "contract_sign": {
+        "kind": "handoff",
+        "submitter_role": "merchandiser",
+        "closer_role": "finance",
+        "submit_label": "已移交财务",
+        "resubmit_label": "补件完成·重交财务",
+        "close_label": "确认收到并关闭",
+        "reject_label": "退回跟单补件",
+        "waiting_submit_text": "待跟单移交",
+        "waiting_close_text": "待财务核收",
+        "submitted_done_text": "已交财务",
+        "rejected_text": "退回补件",
+        "done_text": "已回签",
+        "sla_days": 2,
+    },
+    "artwork": {
+        "kind": "handoff",
+        "submitter_role": "sales",
+        "closer_role": "merchandiser",
+        "submit_label": "确认已提供工艺单",
+        "resubmit_label": "修改完成·重新提交",
+        "close_label": "确认已发工厂(闭环)",
+        "reject_label": "退回业务修改",
+        "waiting_submit_text": "待业务提供",
+        "waiting_close_text": "待发工厂",
+        "submitted_done_text": "已提交·待发厂",
+        "rejected_text": "退回重提",
+        "done_text": "已发厂",
+        "sla_days": 1,  # 业务提交后超 1 天未发工厂自动升红灯
+        "submit_path_field": "artwork_path",
+    },
+    "pre_sample": {
+        "kind": "qa_coop",
+        "partner_role": "sales",
+        "closer_role": "qa",
+        "push_label": "推送给业务提供",
+        "submit_label": "确认已交样给品质",
+        "resubmit_label": "重送样品给品质",
+        "close_label": "确认合格并关闭",
+        "reject_label": "退回业务重送",
+        "waiting_push_text": "待品质推送",
+        "waiting_partner_text": "待业务提供",
+        "waiting_close_text": "待品质审样",
+        "submitted_done_text": "已交品质",
+        "rejected_text": "品质退回",
+        "done_text": "已确认",
+        "sla_days": 2,
+        "close_path_field": "pre_sample_path",
+    },
+    "lab_test": {
+        "kind": "qa_coop",
+        "partner_role": "sales",
+        "closer_role": "qa",
+        "push_label": "推送给业务明确",
+        "submit_label": "已明确并交品质",
+        "resubmit_label": "已补齐·重交品质",
+        "close_label": "检测通过并关闭",
+        "reject_label": "退回业务补齐",
+        "waiting_push_text": "待品质推送",
+        "waiting_partner_text": "待业务明确",
+        "waiting_close_text": "待品质出报告",
+        "submitted_done_text": "已明确·检测中",
+        "rejected_text": "退回补齐",
+        "done_text": "检测通过",
+        "sla_days": 3,
+        "close_path_field": "lab_test_report_path",
+    },
+    "material_ready": {
+        "kind": "solo",
+        "closer_role": "merchandiser",
+        "close_label": "确认物料齐套",
+        "done_text": "已齐套",
+    },
+    "production_start": {
+        "kind": "solo",
+        "closer_role": "merchandiser",
+        "close_label": "确认大货上线",
+        "done_text": "已上线",
+    },
+    "bulk_sample": {
+        "kind": "qa_coop",
+        "partner_role": "merchandiser",
+        "closer_role": "qa",
+        "push_label": "推送给跟单提供",
+        "submit_label": "已交大货样给品质",
+        "resubmit_label": "重送大货样给品质",
+        "close_label": "确认合格并关闭",
+        "reject_label": "退回跟单重送",
+        "waiting_push_text": "待品质推送",
+        "waiting_partner_text": "待跟单提供",
+        "waiting_close_text": "待品质审样",
+        "submitted_done_text": "已交品质",
+        "rejected_text": "品质退回",
+        "done_text": "已确认",
+        "sla_days": 2,
+    },
+    "goods_ready": {
+        "kind": "solo",
+        "closer_role": "merchandiser",
+        "close_label": "确认工厂完货",
+        "done_text": "已完货",
+    },
+    "inspection": {
+        "kind": "handoff",
+        "submitter_role": "merchandiser",
+        "closer_role": "qa",
+        "submit_label": "已排验货·通知品质",
+        "resubmit_label": "整改完成·重排验货",
+        "close_label": "验货合格并关闭",
+        "reject_label": "验货不合格·退回跟单整改",
+        "waiting_submit_text": "待跟单排验货",
+        "waiting_close_text": "待品质验货",
+        "submitted_done_text": "已排验货",
+        "rejected_text": "不合格·待整改",
+        "done_text": "验货合格",
+        "sla_days": 2,
+        "close_path_field": "inspection_report_path",
+    },
+    "shipping_docs": {
+        "kind": "handoff",
+        "submitter_role": "merchandiser",
+        "closer_role": "finance",
+        "submit_label": "已移交财务",
+        "resubmit_label": "补件完成·重交财务",
+        "close_label": "确认收单并关闭",
+        "reject_label": "退回跟单补件",
+        "waiting_submit_text": "待跟单交单",
+        "waiting_close_text": "待财务核收",
+        "submitted_done_text": "已交财务",
+        "rejected_text": "退回补件",
+        "done_text": "已交单",
+        "sla_days": 2,
+    },
 }
 
 
@@ -57,6 +201,53 @@ def get_default_owner_name(db: Optional[Session], role: str) -> str:
     return ROLE_DEFAULT_OWNERS.get(role, "跟单")
 
 
+def resolve_role_person_name(db: Optional[Session], order: OrderItem, role: str) -> str:
+    """为指定岗位解析本订单对应的具体责任人姓名"""
+    if not role:
+        return ""
+    if role == "sales":
+        return order.sales_owner or f"{order.department}业务"
+    if role == "merchandiser":
+        return order.merchandiser_name or get_default_owner_name(db, "merchandiser")
+    return get_default_owner_name(db, role)
+
+
+def get_stage_workflow(stage_key: str) -> dict:
+    return STAGE_WORKFLOW.get(
+        stage_key,
+        {
+            "kind": "solo",
+            "closer_role": "merchandiser",
+            "close_label": "确认完成",
+            "done_text": "已完成",
+        },
+    )
+
+
+def compute_initial_holder_role(stage_key: str, status: str) -> str:
+    """按节点配置与当前状态计算应持球岗位"""
+    if status in ("done", "na"):
+        return ""
+    wf = get_stage_workflow(stage_key)
+    kind = wf["kind"]
+    if kind == "handoff":
+        if status == "in_review":
+            return wf["closer_role"]
+        return wf["submitter_role"]
+    if kind == "qa_coop":
+        if status in ("waiting_partner", "rejected"):
+            return wf["partner_role"]
+        return wf["closer_role"]
+    return wf["closer_role"]
+
+
+def sync_milestone_holder(db: Optional[Session], order: OrderItem, ms: OrderMilestone) -> None:
+    """确保节点的 holder_role / holder_name 与当前状态一致"""
+    role = compute_initial_holder_role(ms.stage_key, ms.status)
+    ms.holder_role = role
+    ms.holder_name = resolve_role_person_name(db, order, role) if role else ""
+
+
 def get_base_delivery_date(order: OrderItem) -> Optional[date]:
     """基准交期规则：有 ETD 用 ETD，无 ETD 用工厂交期倒推"""
     return order.etd or order.factory_delivery_date
@@ -67,7 +258,6 @@ def get_template_for_customer(db: Session, customer_name: str) -> list[dict]:
         tpl = db.query(CustomerTemplate).filter(CustomerTemplate.customer_code == customer_name).first()
         if tpl and tpl.stages_config:
             return tpl.stages_config
-        # 模糊匹配（如 EU-A01 匹配 EU-A01（拼柜客户））
         all_tpls = db.query(CustomerTemplate).all()
         for t in all_tpls:
             if not t.is_default and (t.customer_code in customer_name or customer_name in t.customer_code):
@@ -80,7 +270,7 @@ def get_template_for_customer(db: Session, customer_name: str) -> list[dict]:
 
 
 def build_milestones_for_order(db: Session, order: OrderItem, template_stages: Optional[list[dict]] = None) -> list[OrderMilestone]:
-    """按客户模板和基准交期生成订单节点计划日"""
+    """按客户模板和基准交期生成 10 个订单节点计划日与初始持球人"""
     stages = template_stages or get_template_for_customer(db, order.customer_name)
     base_dt = get_base_delivery_date(order)
     ord_dt = order.order_date or date.today()
@@ -90,6 +280,8 @@ def build_milestones_for_order(db: Session, order: OrderItem, template_stages: O
         if not st.get("enabled", True):
             continue
         key = st["key"]
+        if key == "payment":
+            continue
         anchor = st.get("anchor", "etd")
         offset = int(st.get("offset_days", 0))
         planned: Optional[date] = None
@@ -98,23 +290,21 @@ def build_milestones_for_order(db: Session, order: OrderItem, template_stages: O
         elif base_dt:
             planned = base_dt + timedelta(days=offset)
 
-        # 若合同明确写了工艺单预计日，优先采纳为“工艺单提供”计划日，发工厂顺延 1 天
-        if key == "artwork_provide" and order.artwork_plan_date:
+        # 若合同明确写了工艺单预计日，优先采纳为“工艺单”计划日
+        if key == "artwork" and order.artwork_plan_date:
             planned = order.artwork_plan_date
-        elif key == "artwork_send_factory" and order.artwork_plan_date:
-            planned = order.artwork_plan_date + timedelta(days=1)
 
-        owner_role = st.get("owner_role", "merchandiser")
-        owner_name = st.get("owner_default") or get_default_owner_name(db, owner_role)
-        if owner_role == "merchandiser" and order.merchandiser_name:
-            owner_name = order.merchandiser_name
-        elif owner_role == "sales":
-            owner_name = order.sales_owner or f"{order.department}业务"
+        wf = get_stage_workflow(key)
+        owner_role = wf.get("closer_role", st.get("owner_role", "merchandiser"))
+        owner_name = resolve_role_person_name(db, order, owner_role)
 
         status = "pending"
-        # 不需要第三方检测的订单默认标记无需测试(na)，品质随时可改为开启
+        # 不需要第三方检测的订单默认标记无需测试(na)，品质随时可重新启用
         if key == "lab_test" and not order.requires_lab_test:
             status = "na"
+
+        holder_role = compute_initial_holder_role(key, status)
+        holder_name = resolve_role_person_name(db, order, holder_role) if holder_role else ""
 
         ms = OrderMilestone(
             order_item_id=order.id,
@@ -123,6 +313,8 @@ def build_milestones_for_order(db: Session, order: OrderItem, template_stages: O
             sort_order=int(st.get("sort_order", 0)),
             owner_role=owner_role,
             owner_name=owner_name,
+            holder_role=holder_role,
+            holder_name=holder_name,
             planned_date=planned,
             status=status,
         )
@@ -132,15 +324,9 @@ def build_milestones_for_order(db: Session, order: OrderItem, template_stages: O
 
 
 def recalculate_single_milestone(db: Session, order: OrderItem, ms: OrderMilestone) -> Optional[date]:
-    """按当前基准交期与客户模板重算单个未完成节点的计划日（用于解除手调锁定时恢复跟随模板）"""
+    """按当前基准交期与客户模板重算单个未完成节点的计划日"""
     if ms.status in ("done", "na"):
         return ms.planned_date
-    provide_ms = next((m for m in order.milestones if m.stage_key == "artwork_provide"), None)
-    if ms.stage_key == "artwork_send_factory" and provide_ms and provide_ms.status == "done":
-        provide_date = provide_ms.actual_date or (provide_ms.updated_at.date() if provide_ms.updated_at else date.today())
-        ms.planned_date = provide_date + timedelta(days=1)
-        return ms.planned_date
-
     stages = {s["key"]: s for s in get_template_for_customer(db, order.customer_name)}
     st = stages.get(ms.stage_key)
     if not st:
@@ -159,12 +345,7 @@ def recalculate_single_milestone(db: Session, order: OrderItem, ms: OrderMilesto
 
 
 def recalculate_planned_dates(db: Session, order: OrderItem, force_all: bool = False) -> dict:
-    """ETD 或工厂交期变更后重算未完成节点的计划日。
-
-    - force_all=False（默认）：保护跟单/人工已手调锁定（is_manual_date=True）的节点不被覆盖，仅自动重算未手调节点，
-      并检测手调节点是否与新基准交期冲突（倒挂或落后于新模板日）。
-    - force_all=True（跟单主动一键重算）：全部未完成且锚点为 ETD 的节点按新基准交期重算，并解除手调锁定。
-    """
+    """ETD 或工厂交期变更后重算未完成节点的计划日（保护手调锁定节点不被覆盖）"""
     result = {
         "updated_stages": [],
         "preserved_manual_stages": [],
@@ -175,14 +356,9 @@ def recalculate_planned_dates(db: Session, order: OrderItem, force_all: bool = F
     base_dt = get_base_delivery_date(order)
     if not base_dt:
         return result
-    provide_ms = next((m for m in order.milestones if m.stage_key == "artwork_provide"), None)
+
     for ms in order.milestones:
         if ms.status in ("done", "na"):
-            continue
-        # 业务已提供工艺单时，“工艺单发工厂”截止日锁定为提供日 + 1 天，不再被 ETD 倒推覆盖
-        if ms.stage_key == "artwork_send_factory" and provide_ms and provide_ms.status == "done":
-            provide_date = provide_ms.actual_date or (provide_ms.updated_at.date() if provide_ms.updated_at else date.today())
-            ms.planned_date = provide_date + timedelta(days=1)
             continue
         st = stages.get(ms.stage_key)
         if not st or st.get("anchor", "etd") != "etd":
@@ -213,20 +389,15 @@ def handle_delivery_date_change(
     old_etd: Optional[date],
     old_factory_date: Optional[date],
     actor_name: str,
+    reason: str = "",
 ) -> dict:
-    """ETD 或工厂交期变更后的统一联动：
-    1. 未手调节点自动重算，已手调锁定节点保留原日期；
-    2. 二次修改 ETD（或首次补填 ETD 但存在已手调节点，或无 ETD 时修改工厂交期）时，
-       向负责跟单挂出「ETD/交期变更待复核」警示（倒挂或提前导致手调排期偏晚直接升红灯）。
-    """
+    """ETD 或工厂交期变更后的统一联动：保护手调锁定节点 + 向跟单发出排期复核提醒（附变更原因）"""
     recalc = recalculate_planned_dates(db, order, force_all=False)
     etd_changed = old_etd != order.etd
     factory_changed = old_factory_date != order.factory_delivery_date
 
-    # 判断本次实际触发基准日变化的维度
     if etd_changed:
         is_first_etd_fill = old_etd is None and order.etd is not None
-        # 首次补填 ETD 且没有任何手调锁定节点时，直接自动排期，不额外打扰跟单
         if is_first_etd_fill and not recalc["preserved_manual_stages"]:
             return recalc
         label = "外销 ETD"
@@ -266,6 +437,8 @@ def handle_delivery_date_change(
         title = f"{label}已变更（{old_str} → {new_str}），请跟单复核排期"
 
     desc_parts = [f"{actor_name} 将{label}从 {old_str} 变更为 {new_str}{day_diff_note}。"]
+    if reason:
+        desc_parts.append(f"变更原因：{reason}。")
     if conflict_stages:
         desc_parts.append(f"⚠️ 严重冲突：以下手调节点计划日已晚于新基准交期：{', '.join(conflict_stages)}。")
     if preserved:
@@ -288,60 +461,242 @@ def handle_delivery_date_change(
     return recalc
 
 
-def _artwork_send_urgency(provide_ms: OrderMilestone, today: Optional[date] = None) -> tuple[bool, int, date]:
-    """计算业务闭环工艺单后，跟单发工厂是否已超 1 天（返回 is_over_one_day, days_elapsed, provide_date）"""
+def _handoff_elapsed(ms: OrderMilestone, today: Optional[date] = None) -> tuple[int, float]:
+    """基于系统提交时间戳（submitted_at）计算交接后已经过天数与小时数，杜绝手工倒填日期"""
     today = today or date.today()
-    provide_date = provide_ms.actual_date or (provide_ms.updated_at.date() if provide_ms.updated_at else today)
-    days_elapsed = (today - provide_date).days
-    hours_since_update = (
-        (datetime.utcnow() - provide_ms.updated_at).total_seconds() / 3600.0
-        if provide_ms.updated_at
-        else 0.0
-    )
-    # 超过 1 天判定：实际提供日距今 > 1 天，或实际提供日早于今天且闭环满 24 小时
-    is_over_one_day = (days_elapsed > 1) or (days_elapsed >= 1 and hours_since_update > 24.0)
-    return is_over_one_day, max(days_elapsed, 0), provide_date
+    ref_dt = ms.submitted_at or ms.updated_at or datetime.utcnow()
+    hours = max((datetime.utcnow() - ref_dt).total_seconds() / 3600.0, 0.0)
+    cal_days = max((today - ref_dt.date()).days, 0)
+    return cal_days, hours
+
+
+def _is_in_review_overdue(ms: OrderMilestone, today: Optional[date] = None) -> tuple[bool, int]:
+    """判断 in_review 状态的交接节点是否已超接力 SLA（工艺单超 1 天升红灯，其余超 sla_days 或超计划日升红灯）"""
+    today = today or date.today()
+    wf = get_stage_workflow(ms.stage_key)
+    sla = int(wf.get("sla_days", 2))
+    cal_days, hours = _handoff_elapsed(ms, today)
+    if ms.stage_key == "artwork":
+        over = (cal_days > sla) or (cal_days >= sla and hours > 24.0 * sla)
+        return over, max(cal_days, 1)
+    if cal_days > sla or hours > 24.0 * sla:
+        return True, max(cal_days, 1)
+    if ms.planned_date and (ms.planned_date - today).days < 0:
+        return True, (today - ms.planned_date).days
+    return False, cal_days
+
+
+def _deadline_light(planned_date: Optional[date], today: date, idle_prefix: str = "") -> dict:
+    if not planned_date:
+        return {"light": "gray", "label": f"{idle_prefix}未排期" if idle_prefix else "未排期", "days_diff": None}
+    delta = (planned_date - today).days
+    if delta < 0:
+        return {"light": "red", "label": f"逾期 {-delta}天", "days_diff": delta}
+    if delta <= 3:
+        return {"light": "yellow", "label": f"临期 {delta}天" if delta > 0 else "今日截止", "days_diff": delta}
+    dt_str = planned_date.strftime("%m/%d")
+    return {
+        "light": "idle",
+        "label": f"{idle_prefix}{dt_str}" if idle_prefix else f"{dt_str} 计划",
+        "days_diff": delta,
+    }
 
 
 def compute_milestone_traffic_light(
     ms: OrderMilestone,
     today: Optional[date] = None,
-    all_milestones: Optional[list[OrderMilestone]] = None,
+    viewer_role: str = "admin",
 ) -> dict:
-    """计算单个节点的红黄绿灯态（供 monday.com 全格填色胶囊渲染）"""
+    """按观察者角色计算单节点视角红黄绿灯态：
+    - 球已交出：交出方看绿灯（副标显示待对方处理），接收方看黄/红灯；
+    - 球被退回：退回方看灰灯（计时清空），被退回方看红灯；
+    - 管理层/供管经理看全局真实卡点灯色与当前持球人。
+    """
     today = today or date.today()
+    wf = get_stage_workflow(ms.stage_key)
+    kind = wf["kind"]
+    is_global_observer = viewer_role in ("admin", "supply_manager")
+
     if ms.status == "na":
-        return {"light": "gray", "label": "无需", "days_diff": None}
+        return {"light": "gray", "label": "无需", "sub_label": "", "days_diff": None}
+
     if ms.status == "done":
+        dt_part = ms.actual_date.strftime("%m/%d ") if ms.actual_date else ""
         return {
             "light": "green",
-            "label": ms.actual_date.strftime("%m/%d 完成") if ms.actual_date else "已完成",
+            "label": f"{dt_part}{wf.get('done_text', '已完成')}".strip(),
+            "sub_label": "",
             "days_diff": 0,
         }
+
     if ms.status == "issue":
-        return {"light": "red", "label": ms.note[:10] if ms.note else "异常待闭环", "days_diff": -99}
+        return {
+            "light": "red",
+            "label": (ms.note[:10] if ms.note else "异常待闭环"),
+            "sub_label": ROLE_SHORT_LABELS.get(ms.holder_role or ms.owner_role, ""),
+            "days_diff": -99,
+        }
 
-    # 第二步“工艺单发工厂”联动第一步“工艺单提供”的闭环状态与 1 天红灯升级规则
-    if ms.stage_key == "artwork_send_factory" and all_milestones is not None:
-        provide_ms = next((m for m in all_milestones if m.stage_key == "artwork_provide"), None)
-        if provide_ms:
-            if provide_ms.status not in ("done", "na"):
-                return {"light": "gray", "label": "待业务提供", "days_diff": None}
-            if provide_ms.status == "done":
-                is_over_one_day, days_elapsed, _ = _artwork_send_urgency(provide_ms, today)
-                if is_over_one_day:
-                    return {"light": "red", "label": f"超{max(days_elapsed, 1)}天未发厂", "days_diff": -max(days_elapsed, 1)}
-                return {"light": "yellow", "label": "待发工厂", "days_diff": 0}
+    # ---------- 1. 两段接力节点（合同回签 / 工艺单 / 验货报告 / 出运交单） ----------
+    if kind == "handoff":
+        submitter = wf["submitter_role"]
+        closer = wf["closer_role"]
 
-    if not ms.planned_date:
-        return {"light": "gray", "label": "未排期", "days_diff": None}
+        if ms.status == "pending":
+            # 球在提交方
+            if viewer_role == closer:
+                # 还没交到收口方手里：收口方看灰灯（若提交方已逾期，仅在副标提示不给收口方亮红）
+                sub = ""
+                if ms.planned_date and (ms.planned_date - today).days < 0:
+                    sub = f"对方逾{(today - ms.planned_date).days}天"
+                return {
+                    "light": "gray",
+                    "label": wf["waiting_submit_text"],
+                    "sub_label": sub,
+                    "days_diff": None,
+                }
+            dl = _deadline_light(ms.planned_date, today)
+            sub = wf["waiting_submit_text"] if is_global_observer else ""
+            if viewer_role == submitter and dl["light"] == "idle":
+                sub = wf["waiting_submit_text"]
+            return {**dl, "sub_label": sub}
 
-    delta = (ms.planned_date - today).days
-    if delta < 0:
-        return {"light": "red", "label": f"逾期 {-delta}天", "days_diff": delta}
-    if delta <= 3:
-        return {"light": "yellow", "label": f"临期 {delta}天" if delta > 0 else "今日截止", "days_diff": delta}
-    return {"light": "idle", "label": ms.planned_date.strftime("%m/%d 计划"), "days_diff": delta}
+        if ms.status == "in_review":
+            # 球已交到收口方
+            is_over, days_over = _is_in_review_overdue(ms, today)
+            if viewer_role == submitter:
+                # 提交方视角：自己这棒已交完 -> 绿灯！副标提示对方是否超期
+                sub = (
+                    f"{ROLE_SHORT_LABELS.get(closer, '')}超{days_over}天"
+                    if is_over
+                    else wf["waiting_close_text"]
+                )
+                return {
+                    "light": "green",
+                    "label": wf["submitted_done_text"],
+                    "sub_label": sub,
+                    "days_diff": 0,
+                }
+            # 收口方 & 管理层/其他全局视角：亮黄灯或红灯
+            if is_over:
+                label = (
+                    f"超{days_over}天未发厂"
+                    if ms.stage_key == "artwork"
+                    else f"超{days_over}天{wf['waiting_close_text']}"
+                )
+                return {
+                    "light": "red",
+                    "label": label,
+                    "sub_label": f"待{ROLE_SHORT_LABELS.get(closer, '')}" if is_global_observer else "",
+                    "days_diff": -days_over,
+                }
+            return {
+                "light": "yellow",
+                "label": wf["waiting_close_text"],
+                "sub_label": f"待{ROLE_SHORT_LABELS.get(closer, '')}" if is_global_observer else "",
+                "days_diff": 0,
+            }
+
+        if ms.status == "rejected":
+            # 球被收口方退回给提交方
+            if viewer_role == closer:
+                return {
+                    "light": "gray",
+                    "label": f"已退回{ROLE_SHORT_LABELS.get(submitter, '')}",
+                    "sub_label": f"退回{ms.reject_count}次" if ms.reject_count else "",
+                    "days_diff": None,
+                }
+            return {
+                "light": "red",
+                "label": wf["rejected_text"],
+                "sub_label": f"待{ROLE_SHORT_LABELS.get(submitter, '')}处理",
+                "days_diff": -1,
+            }
+
+    # ---------- 2. 品质协作三段节点（产前样 / 第三方检测 / 大货样） ----------
+    if kind == "qa_coop":
+        partner = wf["partner_role"]
+        closer = wf["closer_role"]  # qa
+
+        if ms.status == "pending":
+            # 初始态：球在品质，等品质确认/调整计划日后推送给业务/跟单
+            if viewer_role == partner:
+                return {
+                    "light": "gray",
+                    "label": wf["waiting_push_text"],
+                    "sub_label": ms.planned_date.strftime("计%m/%d") if ms.planned_date else "",
+                    "days_diff": None,
+                }
+            dl = _deadline_light(ms.planned_date, today)
+            if dl["light"] == "idle":
+                return {
+                    "light": "idle",
+                    "label": wf["waiting_push_text"],
+                    "sub_label": ms.planned_date.strftime("计%m/%d") if ms.planned_date else "",
+                    "days_diff": dl["days_diff"],
+                }
+            return {**dl, "sub_label": wf["waiting_push_text"]}
+
+        if ms.status == "waiting_partner":
+            # 品质已推送，球在业务/跟单手里
+            if viewer_role == closer:
+                sub = ""
+                if ms.planned_date and (ms.planned_date - today).days < 0:
+                    sub = f"{ROLE_SHORT_LABELS.get(partner, '')}逾{(today - ms.planned_date).days}天"
+                elif ms.planned_date:
+                    sub = ms.planned_date.strftime("计%m/%d")
+                return {
+                    "light": "gray",
+                    "label": wf["waiting_partner_text"],
+                    "sub_label": sub,
+                    "days_diff": None,
+                }
+            dl = _deadline_light(ms.planned_date, today)
+            sub = wf["waiting_partner_text"]
+            return {**dl, "sub_label": sub}
+
+        if ms.status == "in_review":
+            # 配合方已交品质，球回品质核验关闭
+            is_over, days_over = _is_in_review_overdue(ms, today)
+            if viewer_role == partner:
+                return {
+                    "light": "green",
+                    "label": wf["submitted_done_text"],
+                    "sub_label": f"品质超{days_over}天" if is_over else wf["waiting_close_text"],
+                    "days_diff": 0,
+                }
+            if is_over:
+                return {
+                    "light": "red",
+                    "label": f"超{days_over}天未确认",
+                    "sub_label": wf["waiting_close_text"],
+                    "days_diff": -days_over,
+                }
+            return {
+                "light": "yellow",
+                "label": wf["waiting_close_text"],
+                "sub_label": "待品质关闭" if is_global_observer else "",
+                "days_diff": 0,
+            }
+
+        if ms.status == "rejected":
+            if viewer_role == closer:
+                return {
+                    "light": "gray",
+                    "label": f"已退回{ROLE_SHORT_LABELS.get(partner, '')}",
+                    "sub_label": f"退回{ms.reject_count}次" if ms.reject_count else "",
+                    "days_diff": None,
+                }
+            return {
+                "light": "red",
+                "label": wf["rejected_text"],
+                "sub_label": f"待{ROLE_SHORT_LABELS.get(partner, '')}重送",
+                "days_diff": -1,
+            }
+
+    # ---------- 3. 跟单独责节点（物料齐套 / 大货上线 / 工厂完货） ----------
+    dl = _deadline_light(ms.planned_date, today)
+    return {**dl, "sub_label": ""}
 
 
 def _ensure_open_alert(
@@ -369,6 +724,8 @@ def _ensure_open_alert(
         existing.severity = severity
         existing.title = title
         existing.description = description
+        existing.owner_role = owner_role
+        existing.owner_name = owner_name
         return existing
 
     alert = OrderAlert(
@@ -386,15 +743,39 @@ def _ensure_open_alert(
     return alert
 
 
+def _close_stage_alerts(
+    db: Session,
+    order_id: int,
+    stage_key: str,
+    alert_types: list[str],
+    close_note: str,
+    closed_by: str = "系统自动闭环",
+) -> None:
+    rows = (
+        db.query(OrderAlert)
+        .filter(
+            OrderAlert.order_item_id == order_id,
+            OrderAlert.stage_key == stage_key,
+            OrderAlert.alert_type.in_(alert_types),
+            OrderAlert.status == "open",
+        )
+        .all()
+    )
+    for a in rows:
+        a.status = "closed"
+        a.close_note = close_note
+        a.closed_by = closed_by
+        a.closed_at = datetime.utcnow()
+
+
 def refresh_order_alerts(db: Session, order: OrderItem) -> None:
-    """扫描单个订单并同步自动警示（不自动关闭特采/异常，必须由责任人显式关闭；仅当节点已正常完成时自动消灯逾期提醒）"""
+    """扫描单个订单并同步自动警示：所有节点警示严格绑定当前持球人（holder_role / holder_name）"""
     if order.is_archived:
         return
     today = date.today()
-
-    # 1. 检查合同下达前审核结果（第一道品质控点；若已显式闭环过则不再重复拉起）
     qa_owner_default = get_default_owner_name(db, "qa")
-    merch_owner_default = get_default_owner_name(db, "merchandiser")
+
+    # 1. 下合同前审核结果（第一道品质控点；若已显式闭环过则不再重复拉起）
     if order.pre_contract_audit_result and order.pre_contract_audit_result not in ("合格", "PASS"):
         already_closed_pre_audit = (
             db.query(OrderAlert)
@@ -420,7 +801,7 @@ def refresh_order_alerts(db: Session, order: OrderItem) -> None:
                 owner_name=qa_owner_default,
             )
 
-    # 2. 检查特采标志（大货生产前未过测/产前样未过“带病下行”）
+    # 2. 特采标志（大货生产前未过测/产前样未过“带病下行”）
     if order.is_special_concession:
         _ensure_open_alert(
             db,
@@ -429,26 +810,12 @@ def refresh_order_alerts(db: Session, order: OrderItem) -> None:
             stage_key="special_concession",
             severity="red",
             title="特采/带病下行待关闭",
-            description=order.qc_notes or "订单标记为特采或测试/产前样未过即推进，须由品质负责人跟进闭环。",
+            description=order.qc_notes or "订单标记为特采或产前样/检测未过即上线，须由品质负责人跟进闭环。",
             owner_role="qa",
             owner_name=qa_owner_default,
         )
 
-    # 3. 验货不合格
-    if order.inspection_status == "failed":
-        _ensure_open_alert(
-            db,
-            order,
-            alert_type="qc_failed",
-            stage_key="inspection",
-            severity="red",
-            title="验货不合格待整改复验",
-            description=order.qc_notes or "QC 验货结果为不合格，需品质跟进整改并重新上传合格验货报告路径。",
-            owner_role="qa",
-            owner_name=qa_owner_default,
-        )
-
-    # 4. ETD 缺失提醒（交由业务维护）
+    # 3. ETD 缺失提醒（交由业务维护，不可手动关闭）
     if not order.etd:
         _ensure_open_alert(
             db,
@@ -462,109 +829,42 @@ def refresh_order_alerts(db: Session, order: OrderItem) -> None:
             owner_name=order.sales_owner or f"{order.department}业务",
         )
     else:
-        # 已填 ETD 时自动消掉缺失提醒
-        missing_alerts = (
-            db.query(OrderAlert)
-            .filter(
-                OrderAlert.order_item_id == order.id,
-                OrderAlert.alert_type == "etd_missing",
-                OrderAlert.status == "open",
-            )
-            .all()
+        _close_stage_alerts(
+            db,
+            order.id,
+            "etd",
+            ["etd_missing"],
+            f"已补充 ETD: {order.etd.isoformat()}",
         )
-        for a in missing_alerts:
-            a.status = "closed"
-            a.close_note = f"已补充 ETD: {order.etd.isoformat()}"
-            a.closed_by = "系统自动闭环"
-            a.closed_at = datetime.utcnow()
 
-    # 5. 工艺单两步联动：业务闭环「工艺单提供」后立即催促跟单发工厂，超过 1 天升级为红灯警示
-    provide_ms = next((m for m in order.milestones if m.stage_key == "artwork_provide"), None)
-    send_ms = next((m for m in order.milestones if m.stage_key == "artwork_send_factory"), None)
-    artwork_handoff_managed = False
-    if provide_ms and send_ms:
-        if send_ms.status in ("done", "na"):
-            open_send_alerts = (
-                db.query(OrderAlert)
-                .filter(
-                    OrderAlert.order_item_id == order.id,
-                    OrderAlert.alert_type == "artwork_send_pending",
-                    OrderAlert.status == "open",
-                )
-                .all()
-            )
-            for a in open_send_alerts:
-                a.status = "closed"
-                a.close_note = "跟单已完成「工艺单发工厂」"
-                a.closed_by = send_ms.updated_by or "系统自动闭环"
-                a.closed_at = datetime.utcnow()
-        elif provide_ms.status == "done":
-            artwork_handoff_managed = True
-            is_over_one_day, days_elapsed, provide_date = _artwork_send_urgency(provide_ms, today)
-            send_ms.planned_date = provide_date + timedelta(days=1)
-            path_tip = f"（路径：{order.artwork_path}）" if order.artwork_path else ""
-            if is_over_one_day:
-                severity = "red"
-                title = f"工艺单已提供超 {max(days_elapsed, 1)} 天，跟单尚未发送工厂"
-                desc = f"业务已于 {provide_date.isoformat()} 提供工艺单{path_tip}，已超过 1 天未发工厂，请跟单立即发送并闭环。"
-            else:
-                severity = "yellow"
-                title = "业务已提供工艺单，请跟单尽快发送工厂"
-                desc = f"业务已于 {provide_date.isoformat()} 提供工艺单{path_tip}，请跟单 1 天内发送工厂并闭环（超 1 天自动升红灯）。"
-            _ensure_open_alert(
-                db,
-                order,
-                alert_type="artwork_send_pending",
-                stage_key="artwork_send_factory",
-                severity=severity,
-                title=title,
-                description=desc,
-                owner_role="merchandiser",
-                owner_name=send_ms.owner_name or order.merchandiser_name or merch_owner_default,
-            )
-        else:
-            # 第一步尚未完成时，不提前催跟单发工厂；若第一步被撤回则清掉旧催发警示
-            artwork_handoff_managed = True
-            stale_send_alerts = (
-                db.query(OrderAlert)
-                .filter(
-                    OrderAlert.order_item_id == order.id,
-                    OrderAlert.stage_key == "artwork_send_factory",
-                    OrderAlert.alert_type.in_(["artwork_send_pending", "overdue"]),
-                    OrderAlert.status == "open",
-                )
-                .all()
-            )
-            for a in stale_send_alerts:
-                a.status = "closed"
-                a.close_note = "业务尚未完成工艺单提供，暂不催发工厂"
-                a.closed_by = "系统自动闭环"
-                a.closed_at = datetime.utcnow()
-
-    # 6. 遍历节点检查逾期/临期/合同未回签
+    # 4. 遍历 10 个节点，按当前持球人同步接力待办 / 退回红灯 / 逾期临期提醒
+    ALL_AUTO_STAGE_ALERT_TYPES = [
+        "overdue",
+        "contract_unsigned",
+        "artwork_send_pending",
+        "handoff_pending",
+        "milestone_rejected",
+        "qc_failed",
+    ]
     for ms in order.milestones:
-        if ms.stage_key == "artwork_send_factory" and artwork_handoff_managed and ms.status not in ("done", "na", "issue"):
-            # 已由上方两步工艺单联动逻辑托管，避免重复生成普通逾期警示
-            continue
+        sync_milestone_holder(db, order, ms)
+        wf = get_stage_workflow(ms.stage_key)
+        holder_role = ms.holder_role or ms.owner_role
+        holder_name = ms.holder_name or resolve_role_person_name(db, order, holder_role)
+
+        # 4.1 已完成 / 无需：自动闭环该节点全部流转与逾期警示
         if ms.status in ("done", "na"):
-            # 节点完成，自动闭环其逾期/临期警示
-            done_alerts = (
-                db.query(OrderAlert)
-                .filter(
-                    OrderAlert.order_item_id == order.id,
-                    OrderAlert.stage_key == ms.stage_key,
-                    OrderAlert.alert_type.in_(["overdue", "contract_unsigned", "artwork_send_pending"]),
-                    OrderAlert.status == "open",
-                )
-                .all()
+            _close_stage_alerts(
+                db,
+                order.id,
+                ms.stage_key,
+                ALL_AUTO_STAGE_ALERT_TYPES,
+                f"节点「{ms.stage_name}」已闭环",
+                closed_by=ms.updated_by or "系统自动闭环",
             )
-            for a in done_alerts:
-                a.status = "closed"
-                a.close_note = f"节点「{ms.stage_name}」已完成"
-                a.closed_by = ms.updated_by or "系统自动闭环"
-                a.closed_at = datetime.utcnow()
             continue
 
+        # 4.2 异常阻塞（solo 或手动标异常）
         if ms.status == "issue":
             _ensure_open_alert(
                 db,
@@ -573,32 +873,30 @@ def refresh_order_alerts(db: Session, order: OrderItem) -> None:
                 stage_key=ms.stage_key,
                 severity="red",
                 title=f"「{ms.stage_name}」标记异常",
-                description=ms.note or "该节点存在阻塞异常，请责任人处理后关闭。",
-                owner_role=ms.owner_role,
-                owner_name=ms.owner_name or get_default_owner_name(db, ms.owner_role),
+                description=ms.note or "该节点存在阻塞异常，请责任人处理后闭环。",
+                owner_role=holder_role,
+                owner_name=holder_name,
             )
             continue
 
-        if not ms.planned_date:
-            continue
-        # 非主看板闭环节点（大货样/货款结算）不自动产生被动逾期警示，避免阻塞出运交单后的归档闭环
-        if ms.stage_key in ("bulk_sample", "payment"):
-            continue
-        delta = (ms.planned_date - today).days
-        if delta < 0:
-            a_type = "contract_unsigned" if ms.stage_key == "contract_sign" else "overdue"
-            title = (
-                f"采购合同逾期 {-delta} 天未回签"
-                if ms.stage_key == "contract_sign"
-                else f"「{ms.stage_name}」已逾期 {-delta} 天"
+        # 4.3 已退回状态（rejected）：清理上游待核警示，给被退回方挂红灯
+        if ms.status == "rejected":
+            _close_stage_alerts(
+                db,
+                order.id,
+                ms.stage_key,
+                ["artwork_send_pending", "handoff_pending", "overdue", "contract_unsigned"],
+                f"节点「{ms.stage_name}」已退回给{ROLE_SHORT_LABELS.get(holder_role, '')}处理",
             )
-            owner_name = ms.owner_name or get_default_owner_name(db, ms.owner_role)
-            if ms.stage_key == "contract_sign":
-                desc = f"计划日 {ms.planned_date.isoformat()}，请跟单催工厂回签合同并提交财务，由财务（{owner_name}）收到核对后在系统确认闭环。"
-            elif ms.stage_key == "shipping_docs":
-                desc = f"计划日 {ms.planned_date.isoformat()}，请跟单集齐出运单据提交财务，由财务（{owner_name}）核对后在系统关闭交单。"
-            else:
-                desc = f"计划日 {ms.planned_date.isoformat()}，当前尚未完成，责任人：{owner_name}。"
+            is_qc_fail = ms.stage_key == "inspection"
+            a_type = "qc_failed" if is_qc_fail else "milestone_rejected"
+            reason_txt = ms.last_reject_reason or ms.note or "需核对整改"
+            title = (
+                f"验货不合格·退回跟单整改"
+                if is_qc_fail
+                else f"「{ms.stage_name}」被退回（待{ROLE_SHORT_LABELS.get(holder_role, '')}重提）"
+            )
+            desc = f"退回原因：{reason_txt}。请 {holder_name} 处理完成后重新提交，提交后自动解除红灯。"
             _ensure_open_alert(
                 db,
                 order,
@@ -607,34 +905,110 @@ def refresh_order_alerts(db: Session, order: OrderItem) -> None:
                 severity="red",
                 title=title,
                 description=desc,
-                owner_role=ms.owner_role,
-                owner_name=owner_name,
+                owner_role=holder_role,
+                owner_name=holder_name,
+            )
+            continue
+
+        # 4.4 已交接待收口确认状态（in_review）：清理退回与旧逾期警示，向收口方亮待办/超期红灯
+        if ms.status == "in_review":
+            _close_stage_alerts(
+                db,
+                order.id,
+                ms.stage_key,
+                ["milestone_rejected", "qc_failed", "overdue", "contract_unsigned"],
+                f"节点「{ms.stage_name}」已进入待{ROLE_SHORT_LABELS.get(holder_role, '')}确认阶段",
+            )
+            is_over, days_over = _is_in_review_overdue(ms, today)
+            ref_str = (ms.submitted_at or ms.updated_at or datetime.utcnow()).strftime("%Y-%m-%d")
+            if ms.stage_key == "artwork":
+                path_tip = f"（路径：{order.artwork_path}）" if order.artwork_path else ""
+                sev = "red" if is_over else "yellow"
+                title = (
+                    f"工艺单已提供超 {days_over} 天，跟单尚未发送工厂"
+                    if is_over
+                    else "业务已提供工艺单，请跟单 1 天内发送工厂"
+                )
+                desc = (
+                    f"业务已于 {ref_str} 提交工艺单{path_tip}，请跟单核对后点击「确认已发工厂」或「退回业务修改」（超 1 天自动升红灯）。"
+                )
+                _ensure_open_alert(
+                    db,
+                    order,
+                    alert_type="artwork_send_pending",
+                    stage_key="artwork",
+                    severity=sev,
+                    title=title,
+                    description=desc,
+                    owner_role="merchandiser",
+                    owner_name=holder_name,
+                )
+            else:
+                sev = "red" if is_over else "yellow"
+                title = (
+                    f"「{ms.stage_name}」已移交超 {days_over} 天，{wf.get('waiting_close_text', '待确认')}"
+                    if is_over
+                    else f"「{ms.stage_name}」已提交，{wf.get('waiting_close_text', '待确认')}"
+                )
+                desc = f"上游已于 {ref_str} 提交，请 {holder_name} 核对后点击「{wf.get('close_label', '确认关闭')}」或「{wf.get('reject_label', '退回')}」。"
+                _ensure_open_alert(
+                    db,
+                    order,
+                    alert_type="handoff_pending",
+                    stage_key=ms.stage_key,
+                    severity=sev,
+                    title=title,
+                    description=desc,
+                    owner_role=holder_role,
+                    owner_name=holder_name,
+                )
+            continue
+
+        # 4.5 pending / waiting_partner：清理退回和待核警示，按计划日检查逾期/临期（责任人严格挂当前持球人！）
+        _close_stage_alerts(
+            db,
+            order.id,
+            ms.stage_key,
+            ["artwork_send_pending", "handoff_pending", "milestone_rejected", "qc_failed"],
+            f"节点「{ms.stage_name}」状态已更新",
+        )
+
+        if not ms.planned_date:
+            continue
+        # 大货样未推送前不自动产生被动逾期红灯，避免无大货样要求订单阻塞归档；品质推送后进入正常到期监控
+        if ms.stage_key == "bulk_sample" and ms.status == "pending":
+            continue
+
+        delta = (ms.planned_date - today).days
+        if delta < 0:
+            a_type = "contract_unsigned" if ms.stage_key == "contract_sign" else "overdue"
+            if ms.stage_key == "contract_sign":
+                title = f"采购合同逾期 {-delta} 天未移交回签"
+                desc = f"计划日 {ms.planned_date.isoformat()}，请跟单（{holder_name}）催工厂回签并移交财务核收。"
+            elif ms.stage_key == "shipping_docs":
+                title = f"出运交单已逾期 {-delta} 天未移交财务"
+                desc = f"计划日 {ms.planned_date.isoformat()}，请跟单（{holder_name}）集齐出运单据后点「已移交财务」。"
+            elif ms.stage_key == "inspection":
+                title = f"验货已逾期 {-delta} 天未排期通知品质"
+                desc = f"计划日 {ms.planned_date.isoformat()}，请跟单（{holder_name}）安排验货并点「已排验货·通知品质」。"
+            else:
+                stage_tip = wf.get("waiting_partner_text") if ms.status == "waiting_partner" else wf.get("waiting_push_text") or wf.get("waiting_submit_text") or ""
+                title = f"「{ms.stage_name}」已逾期 {-delta} 天" + (f"（{stage_tip}）" if stage_tip else "")
+                desc = f"计划日 {ms.planned_date.isoformat()}，当前持球责任人：{holder_name}。"
+            _ensure_open_alert(
+                db,
+                order,
+                alert_type=a_type,
+                stage_key=ms.stage_key,
+                severity="red",
+                title=title,
+                description=desc,
+                owner_role=holder_role,
+                owner_name=holder_name,
             )
             if ms.stage_key == "contract_sign":
-                # 合同回签由临期(overdue)升级为逾期未回签(contract_unsigned)时，关闭旧的临期记录避免并存
-                stale_yellow = (
-                    db.query(OrderAlert)
-                    .filter(
-                        OrderAlert.order_item_id == order.id,
-                        OrderAlert.stage_key == ms.stage_key,
-                        OrderAlert.alert_type == "overdue",
-                        OrderAlert.status == "open",
-                    )
-                    .all()
-                )
-                for a in stale_yellow:
-                    a.status = "closed"
-                    a.close_note = "已升级为合同逾期未回签警示"
-                    a.closed_by = "系统自动闭环"
-                    a.closed_at = datetime.utcnow()
+                _close_stage_alerts(db, order.id, "contract_sign", ["overdue"], "已升级为合同逾期未回签警示")
         elif delta <= 3:
-            owner_name = ms.owner_name or get_default_owner_name(db, ms.owner_role)
-            if ms.stage_key == "contract_sign":
-                yellow_desc = f"计划日 {ms.planned_date.isoformat()}，请跟单尽快回收合同提交财务，由财务（{owner_name}）收齐后确认闭环。"
-            elif ms.stage_key == "shipping_docs":
-                yellow_desc = f"计划日 {ms.planned_date.isoformat()}，请跟单尽快集齐出运单据提交财务，由财务（{owner_name}）核对后关闭交单。"
-            else:
-                yellow_desc = f"计划日 {ms.planned_date.isoformat()}，请每日盯防推进。"
             _ensure_open_alert(
                 db,
                 order,
@@ -642,52 +1016,29 @@ def refresh_order_alerts(db: Session, order: OrderItem) -> None:
                 stage_key=ms.stage_key,
                 severity="yellow",
                 title=f"「{ms.stage_name}」临期（剩余 {delta} 天）",
-                description=yellow_desc,
-                owner_role=ms.owner_role,
-                owner_name=owner_name,
+                description=f"计划日 {ms.planned_date.isoformat()}，当前持球人：{holder_name}，请及时推进。",
+                owner_role=holder_role,
+                owner_name=holder_name,
             )
             if ms.stage_key == "contract_sign":
-                stale_unsigned = (
-                    db.query(OrderAlert)
-                    .filter(
-                        OrderAlert.order_item_id == order.id,
-                        OrderAlert.stage_key == ms.stage_key,
-                        OrderAlert.alert_type == "contract_unsigned",
-                        OrderAlert.status == "open",
-                    )
-                    .all()
-                )
-                for a in stale_unsigned:
-                    a.status = "closed"
-                    a.close_note = f"计划日调整为 {ms.planned_date.isoformat()}，已降级为临期提醒"
-                    a.closed_by = "系统自动闭环"
-                    a.closed_at = datetime.utcnow()
+                _close_stage_alerts(db, order.id, "contract_sign", ["contract_unsigned"], "计划日调整，已降级为临期提醒")
         else:
-            # 改 ETD/交期或调整计划日后，若节点已不再逾期或临期，自动闭环此前残留的时间类警示
-            stale_time_alerts = (
-                db.query(OrderAlert)
-                .filter(
-                    OrderAlert.order_item_id == order.id,
-                    OrderAlert.stage_key == ms.stage_key,
-                    OrderAlert.alert_type.in_(["overdue", "contract_unsigned"]),
-                    OrderAlert.status == "open",
-                )
-                .all()
+            _close_stage_alerts(
+                db,
+                order.id,
+                ms.stage_key,
+                ["overdue", "contract_unsigned"],
+                f"节点「{ms.stage_name}」计划日调整为 {ms.planned_date.isoformat()}（未逾期），系统自动闭环",
             )
-            for a in stale_time_alerts:
-                a.status = "closed"
-                a.close_note = f"节点「{ms.stage_name}」计划日调整为 {ms.planned_date.isoformat()}（未逾期），系统自动闭环"
-                a.closed_by = "系统自动闭环"
-                a.closed_at = datetime.utcnow()
 
 
-def sync_artwork_send_alerts(db: Session) -> None:
-    """查看看板/预警前即时校准所有开放中的「待发工厂」警示，确保满 1 天自动升红灯"""
+def sync_handoff_alerts(db: Session) -> None:
+    """查看看板/预警前即时校准所有处于 in_review 的交接警示（确保工艺单满 1 天自动升红灯）"""
     open_alerts = (
         db.query(OrderAlert)
         .join(OrderItem)
         .filter(
-            OrderAlert.alert_type == "artwork_send_pending",
+            OrderAlert.alert_type.in_(["artwork_send_pending", "handoff_pending"]),
             OrderAlert.status == "open",
             OrderItem.is_archived == False,
         )
@@ -699,29 +1050,39 @@ def sync_artwork_send_alerts(db: Session) -> None:
     changed = False
     for a in open_alerts:
         o = a.order_item
-        provide_ms = next((m for m in o.milestones if m.stage_key == "artwork_provide"), None)
-        if not provide_ms or provide_ms.status != "done":
+        ms = next((m for m in o.milestones if m.stage_key == a.stage_key), None)
+        if not ms or ms.status != "in_review":
             continue
-        is_over_one_day, days_elapsed, provide_date = _artwork_send_urgency(provide_ms, today)
-        target_severity = "red" if is_over_one_day else "yellow"
-        path_tip = f"（路径：{o.artwork_path}）" if o.artwork_path else ""
-        target_title = (
-            f"工艺单已提供超 {max(days_elapsed, 1)} 天，跟单尚未发送工厂"
-            if is_over_one_day
-            else "业务已提供工艺单，请跟单尽快发送工厂"
-        )
-        target_desc = (
-            f"业务已于 {provide_date.isoformat()} 提供工艺单{path_tip}，已超过 1 天未发工厂，请跟单立即发送并闭环。"
-            if is_over_one_day
-            else f"业务已于 {provide_date.isoformat()} 提供工艺单{path_tip}，请跟单 1 天内发送工厂并闭环（超 1 天自动升红灯）。"
-        )
-        if a.severity != target_severity or a.title != target_title or a.description != target_desc:
-            a.severity = target_severity
+        is_over, days_over = _is_in_review_overdue(ms, today)
+        target_sev = "red" if is_over else "yellow"
+        wf = get_stage_workflow(ms.stage_key)
+        ref_str = (ms.submitted_at or ms.updated_at or datetime.utcnow()).strftime("%Y-%m-%d")
+        if ms.stage_key == "artwork":
+            path_tip = f"（路径：{o.artwork_path}）" if o.artwork_path else ""
+            target_title = (
+                f"工艺单已提供超 {days_over} 天，跟单尚未发送工厂"
+                if is_over
+                else "业务已提供工艺单，请跟单 1 天内发送工厂"
+            )
+            target_desc = f"业务已于 {ref_str} 提交工艺单{path_tip}，请跟单核对后点击「确认已发工厂」或「退回业务修改」（超 1 天自动升红灯）。"
+        else:
+            target_title = (
+                f"「{ms.stage_name}」已移交超 {days_over} 天，{wf.get('waiting_close_text', '待确认')}"
+                if is_over
+                else f"「{ms.stage_name}」已提交，{wf.get('waiting_close_text', '待确认')}"
+            )
+            target_desc = a.description
+        if a.severity != target_sev or a.title != target_title or a.description != target_desc:
+            a.severity = target_sev
             a.title = target_title
             a.description = target_desc
             changed = True
     if changed:
         db.commit()
+
+
+# 保留旧别名以兼容导入
+sync_artwork_send_alerts = sync_handoff_alerts
 
 
 def build_daily_anomaly_markdown(db: Session, department: Optional[str] = None) -> dict:
@@ -767,16 +1128,16 @@ def build_daily_anomaly_markdown(db: Session, department: Optional[str] = None) 
     ]
 
     if not open_red and not open_yellow and not pending_stagings:
-        lines.append("✅ 今日所有在执行订单无逾期、无未闭环特采、无待确认预录。")
+        lines.append("✅ 今日所有在执行订单无逾期、无退回积压、无未闭环特采、无待确认预录。")
     else:
         if open_red:
-            lines.append("### 🔴 红灯逾期 / 未回签 / 特采未闭环（需责任人立即处理）")
+            lines.append("### 🔴 红灯逾期 / 退回重提 / 未回签 / 特采未闭环（需持球人立即处理）")
             for a in open_red[:20]:
                 o = a.order_item
                 base_dt = get_base_delivery_date(o)
                 dt_str = base_dt.isoformat() if base_dt else "未定"
                 lines.append(
-                    f"- **[{o.department}·{o.customer_name}] `{o.po_contract_no}` ({o.customer_sku or o.product_code})**｜{a.title}｜交期 `{dt_str}`｜关闭责任人：<font color=\"warning\">{a.owner_name}</font>"
+                    f"- **[{o.department}·{o.customer_name}] `{o.po_contract_no}` ({o.customer_sku or o.product_code})**｜{a.title}｜交期 `{dt_str}`｜当前持球人：<font color=\"warning\">{a.owner_name}</font>"
                 )
             if len(open_red) > 20:
                 lines.append(f"- ... 另有 {len(open_red) - 20} 条红灯，请登录系统查看完整列表")
@@ -793,11 +1154,11 @@ def build_daily_anomaly_markdown(db: Session, department: Optional[str] = None) 
             lines.append("")
 
         if open_yellow:
-            lines.append(f"### 🟡 临期 3 天内预警（共 {len(open_yellow)} 项，抽列前 10）")
+            lines.append(f"### 🟡 临期 / 待核收提醒（共 {len(open_yellow)} 项，抽列前 10）")
             for a in open_yellow[:10]:
                 o = a.order_item
                 lines.append(
-                    f"- [{o.department}] `{o.po_contract_no}`｜{a.title}｜责任人：{a.owner_name}"
+                    f"- [{o.department}] `{o.po_contract_no}`｜{a.title}｜持球人：{a.owner_name}"
                 )
 
     markdown = "\n".join(lines)

@@ -1,5 +1,5 @@
 """初始化账号体系（优先读取未入库的 roster.local.json，否则回退到脱敏 roster.example.json）、客户节点模板与脱敏演示订单"""
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import json
 from pathlib import Path
 from sqlalchemy.orm import Session
@@ -21,7 +21,9 @@ from services.alert_engine import (
     build_milestones_for_order,
     get_default_owner_name,
     refresh_order_alerts,
+    sync_milestone_holder,
 )
+from services.payment_engine import calculate_monthly_schedule, infer_payment_type_and_days
 from services.staging_engine import create_staging_proposal
 
 
@@ -97,7 +99,7 @@ def seed_initial_data(db: Session) -> None:
             CustomerTemplate(
                 customer_code="DEFAULT",
                 display_name="默认通用跟单模板",
-                description="未单独配置模板的客户自动使用此标准 12 节点模板（含工艺单业务提供+跟单发厂两步）。",
+                description="未单独配置模板的客户自动使用此标准 10 节点全角色接力模板。",
                 is_default=True,
                 stages_config=DEFAULT_STAGES,
                 updated_by="系统初始化",
@@ -106,10 +108,8 @@ def seed_initial_data(db: Session) -> None:
         # 拼柜快反客户模板示例
         fast_stages = [dict(s) for s in DEFAULT_STAGES]
         for s in fast_stages:
-            if s["key"] == "artwork_provide":
+            if s["key"] == "artwork":
                 s["offset_days"] = -45
-            elif s["key"] == "artwork_send_factory":
-                s["offset_days"] = -44
             elif s["key"] == "inspection":
                 s["offset_days"] = -7
         db.add(
@@ -210,8 +210,10 @@ def seed_initial_data(db: Session) -> None:
                 "lab_test_result": "未通过",
                 "is_special_concession": True,
                 "qc_notes": "大货已投产但第三方拉力测试未过，属于带病下行，须品质跟进整改关闭。",
-                "done_stages": ["contract_sign", "artwork_provide", "artwork_send_factory", "pre_sample", "material_ready", "production_start"],
+                "done_stages": ["contract_sign", "artwork", "pre_sample", "material_ready", "production_start"],
                 "issue_stages": {"lab_test": "拉力测试未过"},
+                "factory_deposit_paid": True,
+                "factory_deposit_date": today - timedelta(days=28),
             },
             {
                 "department": "73司",
@@ -234,7 +236,7 @@ def seed_initial_data(db: Session) -> None:
                 "total_cbm": 0.75,
                 "unit_price": 2.6,
                 "total_amount": 5241.6,
-                "payment_term": "带款结货",
+                "payment_term": "带款提货",
                 "port_of_loading": "NINGBO",
                 "etd": today + timedelta(days=6),
                 "factory_delivery_date": today + timedelta(days=2),
@@ -244,7 +246,8 @@ def seed_initial_data(db: Session) -> None:
                 "inspection_status": "passed",
                 "inspection_report_path": r"\\fileserver\share\QA_Reports\2027\PO2027B002-1_PASS.pdf",
                 "shipment_no": "SHP-202701-C01",
-                "done_stages": ["contract_sign", "artwork_provide", "artwork_send_factory", "pre_sample", "material_ready", "production_start", "bulk_sample", "goods_ready", "inspection"],
+                "done_stages": ["contract_sign", "artwork", "pre_sample", "material_ready", "production_start", "bulk_sample", "goods_ready", "inspection"],
+                "in_review_stages": ["shipping_docs"],
             },
             {
                 "department": "71司",
@@ -276,7 +279,11 @@ def seed_initial_data(db: Session) -> None:
                 "requires_lab_test": True,
                 "lab_test_items": "CE-EMC / RoHS / UN38.3 电池认证",
                 "lab_test_result": "测试中",
-                "done_stages": ["artwork_provide"],
+                "in_review_stages": ["artwork"],
+                "waiting_partner_stages": ["pre_sample", "lab_test"],
+                "factory_deposit_paid": True,
+                "factory_deposit_date": today - timedelta(days=10),
+                "warehouse_in_date": today - timedelta(days=5),
             },
             {
                 "department": "80司",
@@ -329,7 +336,7 @@ def seed_initial_data(db: Session) -> None:
                 "total_cbm": 24.0,
                 "unit_price": 24.5,
                 "total_amount": 39200.0,
-                "payment_term": "带款提货",
+                "payment_term": "月结30天",
                 "port_of_loading": "NINGBO",
                 "etd": today + timedelta(days=18),
                 "factory_delivery_date": today + timedelta(days=12),
@@ -337,32 +344,53 @@ def seed_initial_data(db: Session) -> None:
                 "pre_contract_audit_result": "合格",
                 "requires_lab_test": False,
                 "shipment_no": "SHP-202701-C01",
-                "done_stages": ["contract_sign", "artwork_provide", "artwork_send_factory", "pre_sample", "material_ready"],
+                "done_stages": ["contract_sign", "artwork", "pre_sample", "material_ready"],
+                "warehouse_in_date": today - timedelta(days=18),
             },
         ]
 
         created_orders = []
         for d in demo_orders:
             done_stages = set(d.pop("done_stages", []))
+            in_review_stages = set(d.pop("in_review_stages", []))
+            waiting_partner_stages = set(d.pop("waiting_partner_stages", []))
             issue_stages = d.pop("issue_stages", {})
             sup = sup_map.get(d["supplier_name"])
+            ptype, cdays = infer_payment_type_and_days(d.get("payment_term", ""))
             o = OrderItem(
                 supplier_id=sup.id if sup else None,
                 factory_code=sup.factory_code if sup else "",
+                initial_etd=d.get("etd"),
+                factory_payment_type=ptype,
+                factory_payment_credit_days=cdays,
                 **d,
             )
+            if o.warehouse_in_date and cdays:
+                due_dt, pay_dt, _ = calculate_monthly_schedule(o.warehouse_in_date, cdays)
+                o.factory_payment_due_date = due_dt
+                o.factory_payment_planned_date = pay_dt
+                o.factory_payment_status = "planned"
             db.add(o)
             db.flush()
             ms_list = build_milestones_for_order(db, o)
             for ms in ms_list:
                 if ms.stage_key in done_stages:
                     ms.status = "done"
-                    ms.actual_date = today if (o.po_contract_no == "PO2027C003-1" and ms.stage_key == "artwork_provide") else (today - timedelta(days=2))
-                    ms.updated_by = o.sales_owner if ms.owner_role == "sales" else o.merchandiser_name
+                    ms.actual_date = today - timedelta(days=2)
+                    ms.updated_by = o.merchandiser_name
+                elif ms.stage_key in in_review_stages:
+                    ms.status = "in_review"
+                    ms.submitted_at = datetime.utcnow()
+                    ms.updated_by = o.sales_owner if ms.stage_key == "artwork" else o.merchandiser_name
+                elif ms.stage_key in waiting_partner_stages:
+                    ms.status = "waiting_partner"
+                    ms.submitted_at = datetime.utcnow()
+                    ms.updated_by = qa_default
                 if ms.stage_key in issue_stages:
                     ms.status = "issue"
                     ms.note = issue_stages[ms.stage_key]
                     ms.updated_by = qa_default
+                sync_milestone_holder(db, o, ms)
             db.add(
                 AuditLog(
                     order_item_id=o.id,

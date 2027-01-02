@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import {
   ChevronDown,
   ChevronRight,
@@ -14,15 +14,20 @@ import {
   RotateCcw,
   Lock,
   Unlock,
+  Clock,
+  Send,
+  UserCheck,
 } from 'lucide-react'
 import { api } from '../api'
-import { BoardKpis, MilestoneItem, OrderItem, StagingItem, UserInfo } from '../types'
+import { previewMonthlySchedule } from '../paymentRules'
+import { AuditLogItem, BoardKpis, MilestoneAction, MilestoneItem, OrderItem, StagingItem, UserInfo } from '../types'
 
 interface Props {
   user: UserInfo
   orders: OrderItem[]
   kpis: BoardKpis
   groupMode: 'urgency' | 'department' | 'customer' | 'supplier'
+  focusMode?: 'global' | 'my_todo'
   archivedView?: boolean
   onSelectOrder: (id: number) => void
   onRefresh: () => void
@@ -31,19 +36,18 @@ interface Props {
   activeSeverity: string
 }
 
-// 表格主展示的核心节点列顺序（合同回签与出运交单由财务确认；工艺单分业务提供+路径与跟单发厂两步）
+// 主看板精简 10 个核心节点（原工艺单两列合为 1 列；每个节点明确持球接力）
 const BOARD_STAGE_COLUMNS = [
-  { key: 'contract_sign', label: '合同回签(财务)' },
-  { key: 'artwork_provide', label: '工艺单提供(业务)' },
-  { key: 'artwork_send_factory', label: '工艺单发厂(跟单)' },
-  { key: 'pre_sample', label: '产前样(品质)' },
+  { key: 'contract_sign', label: '合同回签' },
+  { key: 'artwork', label: '工艺单' },
+  { key: 'pre_sample', label: '产前样' },
   { key: 'lab_test', label: '第三方检测' },
   { key: 'material_ready', label: '物料齐套' },
   { key: 'production_start', label: '大货上线' },
-  { key: 'bulk_sample', label: '大货样(品质)' },
+  { key: 'bulk_sample', label: '大货样' },
   { key: 'goods_ready', label: '工厂完货' },
   { key: 'inspection', label: '验货报告' },
-  { key: 'shipping_docs', label: '出运交单(财务)' },
+  { key: 'shipping_docs', label: '出运交单' },
 ]
 
 const STAGE_PATH_META: Record<
@@ -55,27 +59,27 @@ const STAGE_PATH_META: Record<
     shortDoneLabel: string
   }
 > = {
-  artwork_provide: {
+  artwork: {
     field: 'artwork_path',
-    label: '工艺单内部路径（闭环必填）',
+    label: '工艺单内部路径',
     placeholder: '\\\\fileserver\\share\\Artwork\\2027\\工艺单.pdf',
-    shortDoneLabel: '已提供 · 路径',
+    shortDoneLabel: '已发厂 · 路径',
   },
   pre_sample: {
     field: 'pre_sample_path',
-    label: '产前样路径（闭环必填）',
+    label: '产前样路径',
     placeholder: '\\\\fileserver\\share\\QA_Samples\\2027\\产前样确认单.pdf',
     shortDoneLabel: '已确认 · 路径',
   },
   lab_test: {
     field: 'lab_test_report_path',
-    label: '第三方检测报告路径（闭环必填）',
+    label: '第三方检测报告路径',
     placeholder: '\\\\fileserver\\share\\QA_LabTests\\2027\\检测报告.pdf',
     shortDoneLabel: '已通过 · 报告',
   },
   inspection: {
     field: 'inspection_report_path',
-    label: '验货报告路径（闭环必填）',
+    label: '验货报告路径',
     placeholder: '\\\\fileserver\\share\\QA_Reports\\2027\\验货报告.pdf',
     shortDoneLabel: '合格 · 报告',
   },
@@ -116,6 +120,7 @@ export const BoardView: React.FC<Props> = ({
   orders,
   kpis,
   groupMode,
+  focusMode = 'global',
   archivedView = false,
   onSelectOrder,
   onRefresh,
@@ -128,16 +133,22 @@ export const BoardView: React.FC<Props> = ({
     order: OrderItem
     ms: MilestoneItem
   } | null>(null)
-  const [msStatus, setMsStatus] = useState('pending')
   const [msPlanned, setMsPlanned] = useState('')
-  const [msActual, setMsActual] = useState('')
   const [msNote, setMsNote] = useState('')
+  const [msReason, setMsReason] = useState('')
   const [msReportPath, setMsReportPath] = useState('')
+  const [msLogs, setMsLogs] = useState<AuditLogItem[]>([])
+  const [loadingMsLogs, setLoadingMsLogs] = useState(false)
   const [savingMs, setSavingMs] = useState(false)
+
+  // 工厂付款快速排期弹窗态
   const [editingPaymentOrder, setEditingPaymentOrder] = useState<OrderItem | null>(null)
+  const [fpType, setFpType] = useState<'cod' | 'monthly' | 'deposit_balance'>('cod')
+  const [fpCreditDays, setFpCreditDays] = useState('30')
+  const [fpWhDate, setFpWhDate] = useState('')
+  const [fpDepositPaid, setFpDepositPaid] = useState(false)
   const [fpStatus, setFpStatus] = useState<'unscheduled' | 'planned' | 'paid'>('unscheduled')
   const [fpPlanned, setFpPlanned] = useState('')
-  const [fpPaidDate, setFpPaidDate] = useState('')
   const [fpNote, setFpNote] = useState('')
   const [savingFp, setSavingFp] = useState(false)
   const [stagingBusyId, setStagingBusyId] = useState<number | null>(null)
@@ -162,56 +173,91 @@ export const BoardView: React.FC<Props> = ({
   const showFactoryPaymentCol = !isQa
   const showFinancePriceCol = isFinance
 
+  // 「只看我的待办」模式下，只展示球在自己手上的订单行
+  const displayOrders =
+    focusMode === 'my_todo' && !archivedView
+      ? orders.filter((o) => (o.my_todo_count || 0) > 0)
+      : orders
+
+  useEffect(() => {
+    if (!editingCell) {
+      setMsLogs([])
+      return
+    }
+    setLoadingMsLogs(true)
+    api
+      .getMilestoneLogs(editingCell.order.id, editingCell.ms.stage_key)
+      .then((res) => setMsLogs(res.items || []))
+      .catch(() => setMsLogs([]))
+      .finally(() => setLoadingMsLogs(false))
+  }, [editingCell?.order.id, editingCell?.ms.stage_key, editingCell?.ms.updated_at])
+
   const openMilestoneModal = (order: OrderItem, ms: MilestoneItem) => {
     setEditingCell({ order, ms })
-    setMsStatus(ms.status)
     setMsPlanned(ms.planned_date || '')
-    // 业务在列表点击未闭环的「工艺单提供」时默认预填今日，便于直接输入路径+时间一步闭环
-    const defaultActual =
-      ms.stage_key === 'artwork_provide' && ms.can_edit && !ms.actual_date
-        ? new Date().toISOString().slice(0, 10)
-        : ms.actual_date || ''
-    setMsActual(defaultActual)
     setMsNote(ms.note || '')
+    setMsReason('')
     const pathMeta = STAGE_PATH_META[ms.stage_key]
     setMsReportPath(pathMeta ? order[pathMeta.field] || '' : '')
   }
 
-  const saveMilestone = async (forceDone = false) => {
+  const executeMilestoneAction = async (act: MilestoneAction) => {
     if (!editingCell) return
-    const finalStatus = forceDone ? 'done' : msStatus
     const pathMeta = STAGE_PATH_META[editingCell.ms.stage_key]
-    if (pathMeta && finalStatus === 'done' && !msReportPath.trim()) {
-      onToast(`「${editingCell.ms.stage_name}」标记为已完成闭环前，必须先填写${pathMeta.label.replace('（闭环必填）', '')}`)
+    if (act.requires_path && !msReportPath.trim()) {
+      onToast(`执行「${act.label}」前，必须先填写${pathMeta?.label || '对应路径'}`)
+      return
+    }
+    if (act.requires_reason && !msReason.trim()) {
+      onToast(`执行「${act.label}」必须填写明确原因`)
       return
     }
     setSavingMs(true)
     try {
       const payload: Record<string, any> = {
-        status: finalStatus,
-        planned_date: msPlanned || null,
-        actual_date:
-          finalStatus === 'done'
-            ? msActual || new Date().toISOString().slice(0, 10)
-            : msActual || null,
+        action: act.action,
         note: msNote,
+        reason: msReason.trim() || undefined,
       }
-      if (pathMeta) {
+      if (editingCell.ms.can_edit_planned_date && msPlanned !== (editingCell.ms.planned_date || '')) {
+        payload.planned_date = msPlanned || null
+      }
+      if (pathMeta && msReportPath.trim() !== (editingCell.order[pathMeta.field] || '')) {
         payload[pathMeta.field] = msReportPath.trim()
+      } else if (act.requires_path) {
+        payload[act.requires_path] = msReportPath.trim()
       }
       await api.updateMilestone(editingCell.order.id, editingCell.ms.stage_key, payload)
-      const plannedChanged = (msPlanned || '') !== (editingCell.ms.planned_date || '')
-      onToast(
-        editingCell.ms.stage_key === 'artwork_provide' && finalStatus === 'done'
-          ? '工艺单提供已闭环，已生成催促跟单发工厂警示'
-          : plannedChanged && msPlanned
-          ? `已更新「${editingCell.ms.stage_name}」计划日并自动手调锁定（改 ETD 不覆盖）`
-          : `已更新「${editingCell.ms.stage_name}」并记录时间线`
-      )
+      onToast(`「${editingCell.ms.stage_name}」已执行：${act.label}（系统已自动记录时间与留痕）`)
       setEditingCell(null)
       onRefresh()
     } catch (e: any) {
-      onToast(e.message || '更新失败')
+      onToast(e.message || '操作失败')
+    } finally {
+      setSavingMs(false)
+    }
+  }
+
+  const saveMilestonePlanOnly = async () => {
+    if (!editingCell) return
+    setSavingMs(true)
+    try {
+      const payload: Record<string, any> = {
+        action: 'update_plan',
+        planned_date: msPlanned || null,
+        note: msNote,
+        reason: msReason.trim() || undefined,
+      }
+      const pathMeta = STAGE_PATH_META[editingCell.ms.stage_key]
+      if (pathMeta && msReportPath.trim() !== (editingCell.order[pathMeta.field] || '')) {
+        payload[pathMeta.field] = msReportPath.trim()
+      }
+      await api.updateMilestone(editingCell.order.id, editingCell.ms.stage_key, payload)
+      onToast(`已更新「${editingCell.ms.stage_name}」计划日/备注并写入节点与全局留痕`)
+      setEditingCell(null)
+      onRefresh()
+    } catch (e: any) {
+      onToast(e.message || '保存失败')
     } finally {
       setSavingMs(false)
     }
@@ -244,39 +290,43 @@ export const BoardView: React.FC<Props> = ({
 
   const openPaymentModal = (order: OrderItem) => {
     setEditingPaymentOrder(order)
+    setFpType(order.factory_payment_type || 'cod')
+    setFpCreditDays(String(order.factory_payment_credit_days || 30))
+    setFpWhDate(order.warehouse_in_date || '')
+    setFpDepositPaid(Boolean(order.factory_deposit_paid))
     setFpStatus(order.factory_payment_status || 'unscheduled')
     setFpPlanned(order.factory_payment_planned_date || '')
-    setFpPaidDate(order.factory_payment_date || '')
     setFpNote(order.factory_payment_note || '')
   }
 
-  const saveFactoryPayment = async (forcePaid = false) => {
+  const saveFactoryPayment = async (opts?: { forcePaid?: boolean; archiveAfter?: boolean }) => {
     if (!editingPaymentOrder) return
-    const targetStatus = forcePaid ? 'paid' : fpStatus
-    if (targetStatus === 'planned' && !fpPlanned) {
-      onToast('标记为「计划付款」时，请先选择计划付款日期')
+    const targetStatus = opts?.forcePaid ? 'paid' : fpStatus
+    if (targetStatus === 'planned' && !fpPlanned && !(fpType !== 'cod' && fpWhDate)) {
+      onToast('标记为「计划付款」时，请先填写计划付款日（月结可直接填进仓日自动推算）')
       return
     }
     setSavingFp(true)
     try {
       const payload: Record<string, any> = {
+        factory_payment_type: fpType,
+        factory_payment_credit_days: fpType === 'cod' ? null : Number(fpCreditDays) || 30,
+        warehouse_in_date: fpWhDate || null,
+        factory_deposit_paid: fpType === 'deposit_balance' ? fpDepositPaid : false,
         factory_payment_status: targetStatus,
         factory_payment_planned_date: targetStatus === 'unscheduled' ? null : fpPlanned || null,
-        factory_payment_date:
-          targetStatus === 'paid'
-            ? fpPaidDate || new Date().toISOString().slice(0, 10)
-            : targetStatus === 'unscheduled'
-            ? null
-            : fpPaidDate || null,
         factory_payment_note: fpNote.trim(),
+      }
+      if (opts?.archiveAfter !== undefined) {
+        payload.factory_payment_archived = opts.archiveAfter
       }
       await api.updateOrder(editingPaymentOrder.id, payload)
       onToast(
-        targetStatus === 'paid'
-          ? '已登记工厂付款完成并写入时间线'
-          : targetStatus === 'planned'
-          ? `已登记计划付款日期：${fpPlanned}`
-          : '已重置为待排期'
+        opts?.archiveAfter
+          ? '付款已归档（可在供方付款台账「已付归档」查看）'
+          : targetStatus === 'paid'
+          ? '已确认工厂付款完成（系统自动记录今日付款日期）'
+          : '工厂付款排期已保存并写入留痕'
       )
       setEditingPaymentOrder(null)
       onRefresh()
@@ -340,12 +390,22 @@ export const BoardView: React.FC<Props> = ({
   // 根据 groupMode 生成分组
   const buildGroups = (): { key: string; title: string; color: string; rows: OrderItem[] }[] => {
     if (archivedView) {
-      return [{ key: 'archived', title: '已归档历史订单', color: '#64748B', rows: orders }]
+      return [{ key: 'archived', title: '已归档历史订单', color: '#64748B', rows: displayOrders }]
+    }
+    if (focusMode === 'my_todo') {
+      return [
+        {
+          key: 'my_todo',
+          title: `当前球在我手上的待办订单（共 ${displayOrders.length} 笔，高亮格为需我处理的节点）`,
+          color: '#EA5504',
+          rows: displayOrders,
+        },
+      ].filter((g) => g.rows.length > 0)
     }
     if (groupMode === 'urgency') {
-      const g1 = orders.filter((o) => o.urgency_group === 'urgent')
-      const g2 = orders.filter((o) => o.urgency_group === 'upcoming')
-      const g3 = orders.filter((o) => o.urgency_group === 'normal')
+      const g1 = displayOrders.filter((o) => o.urgency_group === 'urgent')
+      const g2 = displayOrders.filter((o) => o.urgency_group === 'upcoming')
+      const g3 = displayOrders.filter((o) => o.urgency_group === 'normal')
       return [
         { key: 'urgent', title: '红灯预警 & 急单 / 待确认预录（ETD 15天内）', color: '#E2445C', rows: g1 },
         { key: 'upcoming', title: '近期出运 & 临期盯防（16–30天）', color: '#FDAB3D', rows: g2 },
@@ -355,7 +415,7 @@ export const BoardView: React.FC<Props> = ({
 
     const palette = ['#EA5504', '#0073EA', '#00C875', '#8B5CF6', '#FDAB3D', '#E2445C']
     const map = new Map<string, OrderItem[]>()
-    orders.forEach((o) => {
+    displayOrders.forEach((o) => {
       const k =
         groupMode === 'department'
           ? o.department
@@ -659,25 +719,30 @@ export const BoardView: React.FC<Props> = ({
                                     )
                                   }
 
-                                  // 工艺单提供 / 产前样 / 第三方检测 / 验货报告：已有路径时展示快捷复制入口；业务在列表可直接点击填工艺单路径与时间
                                   const stagePathMeta = STAGE_PATH_META[col.key]
                                   const stagePathValue = stagePathMeta ? o[stagePathMeta.field] : ''
-                                  const isQuickArtworkProvide =
-                                    col.key === 'artwork_provide' && ms.can_edit && ms.status !== 'done'
-
                                   const isManualLocked =
                                     Boolean(ms.is_manual_date) && ms.status !== 'done' && ms.status !== 'na'
+                                  const dimInTodoMode = focusMode === 'my_todo' && !ms.is_my_turn
+                                  const highlightMyTurn = focusMode === 'my_todo' && ms.is_my_turn
 
                                   return (
                                     <td key={col.key} className="p-1">
                                       <button
                                         type="button"
                                         onClick={() => openMilestoneModal(o, ms)}
-                                        title={`${ms.stage_name} | 计划: ${ms.planned_date || '无'}${isManualLocked ? '（已手调锁定，改ETD不自动覆写）' : ''} | 责任人: ${ms.owner_name}${stagePathValue ? ` | 路径: ${stagePathValue}` : isQuickArtworkProvide ? ' | 点击直接填写工艺单时间与内部路径' : ''}`}
-                                        className={`relative w-full h-9 px-1.5 rounded-md text-[11px] font-medium flex flex-col items-center justify-center leading-tight transition ${getPillClass(
+                                        title={`${ms.stage_name} | 当前持球: ${ms.holder_name || '已闭环'} | 计划: ${ms.planned_date || '无'}${isManualLocked ? '（手调锁定）' : ''}${ms.reject_count ? ` | 退回${ms.reject_count}次` : ''}${stagePathValue ? ` | 路径: ${stagePathValue}` : ''}`}
+                                        className={`relative w-full h-10 px-1.5 rounded-md text-[11px] font-medium flex flex-col items-center justify-center leading-tight transition ${getPillClass(
                                           ms.traffic_light.light
-                                        )}`}
+                                        )} ${dimInTodoMode ? 'opacity-30 hover:opacity-80' : ''} ${
+                                          highlightMyTurn ? 'ring-2 ring-[#EA5504] ring-offset-1 shadow-sm' : ''
+                                        }`}
                                       >
+                                        {ms.reject_count > 0 && ms.status !== 'done' && (
+                                          <span className="absolute -top-1 -left-1 text-[9px] px-1 rounded bg-slate-900 text-white font-bold leading-tight">
+                                            退{ms.reject_count}
+                                          </span>
+                                        )}
                                         {isManualLocked && (
                                           <Lock
                                             className="w-2.5 h-2.5 absolute top-1 right-1 opacity-80"
@@ -685,28 +750,20 @@ export const BoardView: React.FC<Props> = ({
                                           />
                                         )}
                                         <span className="truncate max-w-full">
-                                          {col.key === 'artwork_provide' && stagePathValue && ms.status === 'done'
-                                            ? `${ms.actual_date ? `${ms.actual_date.slice(5).replace('-', '/')} ` : ''}已提供`
-                                            : stagePathMeta && stagePathValue && ms.status === 'done'
-                                            ? stagePathMeta.shortDoneLabel
-                                            : ms.traffic_light.label}
+                                          {ms.traffic_light.label}
                                         </span>
                                         {stagePathMeta && stagePathValue ? (
                                           <span
                                             onClick={(e) =>
-                                              copyLanPath(
-                                                e,
-                                                stagePathValue,
-                                                stagePathMeta.label.replace('（闭环必填）', '')
-                                              )
+                                              copyLanPath(e, stagePathValue, stagePathMeta.label)
                                             }
                                             className="inline-flex items-center gap-0.5 text-[9px] opacity-90 underline mt-0.5"
                                           >
                                             <Copy className="w-2.5 h-2.5" /> 复制路径
                                           </span>
-                                        ) : isQuickArtworkProvide ? (
-                                          <span className="text-[9px] opacity-85 underline mt-0.5">
-                                            填时间/路径
+                                        ) : ms.traffic_light.sub_label ? (
+                                          <span className="text-[9px] opacity-85 truncate max-w-full mt-0.5">
+                                            {ms.traffic_light.sub_label}
                                           </span>
                                         ) : null}
                                       </button>
@@ -714,28 +771,25 @@ export const BoardView: React.FC<Props> = ({
                                   )
                                 })}
 
-                                {/* 工厂付款台账列（跟单维护，独立于归档与全局红灯；品质端口隐藏） */}
+                                {/* 工厂付款台账列（展示付款类型 + 预计付款日 / 带款需申请 / 已付日期） */}
                                 {showFactoryPaymentCol && (
                                   <td className="p-1">
                                     <button
                                       type="button"
                                       onClick={() => openPaymentModal(o)}
-                                      title={`工厂付款台账 | 供应商: ${o.supplier_name} | 付款条款: ${o.payment_term || '未填'} | 计划日: ${o.factory_payment_planned_date || '无'} | 实付日: ${o.factory_payment_date || '无'}${o.factory_payment_note ? ` | 备注: ${o.factory_payment_note}` : ''}`}
-                                      className={`w-full h-9 px-1.5 rounded-md text-[11px] font-medium flex flex-col items-center justify-center leading-tight transition ${getFactoryPaymentPillClass(
+                                      title={`工厂付款 | 类型: ${o.factory_payment_type_label || '带款提货'} | 条款: ${o.payment_term || '未填'} | 计划日: ${o.factory_payment_planned_date || '待排'} | 实付日: ${o.factory_payment_date || '未付'}${o.schedule_rule_hint ? ` | ${o.schedule_rule_hint}` : ''}`}
+                                      className={`w-full h-10 px-1.5 rounded-md text-[11px] font-medium flex flex-col items-center justify-center leading-tight transition ${getFactoryPaymentPillClass(
                                         o.factory_payment_light?.light || 'gray'
                                       )}`}
                                     >
                                       <span className="truncate max-w-full">
                                         {o.factory_payment_light?.label || '待排期'}
                                       </span>
-                                      {o.factory_payment_status === 'planned' &&
-                                        o.factory_payment_planned_date &&
-                                        (o.factory_payment_light?.light === 'red' ||
-                                          o.factory_payment_light?.light === 'yellow') && (
-                                          <span className="text-[9px] opacity-90 mt-0.5">
-                                            计划 {o.factory_payment_planned_date.slice(5).replace('-', '/')}
-                                          </span>
-                                        )}
+                                      {o.factory_payment_light?.sub_label && (
+                                        <span className="text-[9px] opacity-90 truncate max-w-full mt-0.5">
+                                          {o.factory_payment_light.sub_label}
+                                        </span>
+                                      )}
                                     </button>
                                   </td>
                                 )}
@@ -1066,9 +1120,11 @@ export const BoardView: React.FC<Props> = ({
         </div>
       )}
 
-      {/* ========== 点击工厂付款胶囊弹出的紧凑编辑弹窗 ========== */}
+      {/* ========== 点击工厂付款胶囊弹出的紧凑编辑弹窗（带款提货 / 月结自动推算 / 定金+尾款 / 付完归档） ========== */}
       {editingPaymentOrder && (() => {
         const canEditFp = editingPaymentOrder.can_edit_factory_payment ?? canReviewStaging
+        const monthlyPreview =
+          fpType !== 'cod' && fpWhDate ? previewMonthlySchedule(fpWhDate, Number(fpCreditDays) || 30) : null
         return (
           <div
             onClick={() => setEditingPaymentOrder(null)}
@@ -1076,11 +1132,11 @@ export const BoardView: React.FC<Props> = ({
           >
             <div
               onClick={(e) => e.stopPropagation()}
-              className="bg-white rounded-2xl border border-[#E6E9EF] shadow-xl w-full max-w-md p-5 space-y-4"
+              className="bg-white rounded-2xl border border-[#E6E9EF] shadow-xl w-full max-w-lg p-5 space-y-4 max-h-[90vh] overflow-y-auto"
             >
               <div className="flex items-start justify-between">
                 <div>
-                  <h3 className="text-base font-bold text-slate-900">工厂付款日期（跟单台账）</h3>
+                  <h3 className="text-base font-bold text-slate-900">供应商付款排期（跟单台账）</h3>
                   <p className="text-xs text-slate-500 mt-0.5">
                     {editingPaymentOrder.po_contract_no} · {editingPaymentOrder.supplier_name}
                   </p>
@@ -1106,31 +1162,28 @@ export const BoardView: React.FC<Props> = ({
 
               {!canEditFp && (
                 <div className="text-xs bg-amber-50 border border-amber-200 text-amber-800 rounded-lg px-3 py-2">
-                  当前角色（{user.role_label}）仅可查看工厂付款台账，仅跟单 / 供管经理 / 管理层可编辑。
+                  当前角色（{user.role_label}）仅可查看，仅跟单 / 供管经理 / 管理层可编辑。
                 </div>
               )}
 
               <div className="space-y-3 text-xs">
                 <div>
-                  <label className="block text-slate-500 mb-1.5">付款状态</label>
+                  <label className="block text-slate-500 mb-1.5">付款类型分类</label>
                   <div className="grid grid-cols-3 gap-1.5">
                     {[
-                      { k: 'unscheduled' as const, label: '待排期', cls: 'bg-[#F1F4F9] text-slate-700' },
-                      { k: 'planned' as const, label: '计划付款', cls: 'bg-[#0073EA] text-white' },
-                      { k: 'paid' as const, label: '已付款', cls: 'bg-[#00C875] text-white' },
+                      { k: 'cod' as const, label: '带款提货(提前申请)' },
+                      { k: 'monthly' as const, label: '月结排款' },
+                      { k: 'deposit_balance' as const, label: '定金 + 尾款' },
                     ].map((opt) => (
                       <button
                         key={opt.k}
                         type="button"
                         disabled={!canEditFp}
-                        onClick={() => {
-                          setFpStatus(opt.k)
-                          if (opt.k === 'paid' && !fpPaidDate) {
-                            setFpPaidDate(new Date().toISOString().slice(0, 10))
-                          }
-                        }}
-                        className={`py-2 rounded-lg font-medium transition ${opt.cls} ${
-                          fpStatus === opt.k ? 'ring-2 ring-offset-1 ring-slate-900' : 'opacity-70 hover:opacity-100'
+                        onClick={() => setFpType(opt.k)}
+                        className={`py-2 px-1.5 rounded-lg font-medium border transition ${
+                          fpType === opt.k
+                            ? 'bg-[#FFF3EC] border-[#EA5504] text-[#EA5504]'
+                            : 'bg-white border-[#E6E9EF] text-slate-600 hover:bg-slate-50'
                         }`}
                       >
                         {opt.label}
@@ -1139,14 +1192,76 @@ export const BoardView: React.FC<Props> = ({
                   </div>
                 </div>
 
+                {fpType === 'deposit_balance' && (
+                  <label className="flex items-center justify-between bg-[#F9FAFC] border border-[#E6E9EF] rounded-xl px-3 py-2 cursor-pointer">
+                    <span className="text-slate-700 font-medium">
+                      定金已付{editingPaymentOrder.factory_deposit_date ? `（${editingPaymentOrder.factory_deposit_date}）` : ''}
+                    </span>
+                    <input
+                      type="checkbox"
+                      disabled={!canEditFp}
+                      checked={fpDepositPaid}
+                      onChange={(e) => setFpDepositPaid(e.target.checked)}
+                      className="rounded text-[#EA5504] focus:ring-[#EA5504]"
+                    />
+                  </label>
+                )}
+
+                {fpType !== 'cod' && (
+                  <div className="bg-[#FFF9F5] border border-[#FFE4D4] rounded-xl p-3 space-y-2">
+                    <div className="text-[11px] font-semibold text-[#EA5504]">
+                      月结尾款自动排款规则：进仓日 + 账期天数 → 上半月到期当月月底付，下半月到期下月 15 日付
+                    </div>
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-slate-500 mb-1">进仓日期</label>
+                        <input
+                          type="date"
+                          disabled={!canEditFp}
+                          value={fpWhDate}
+                          onChange={(e) => {
+                            const v = e.target.value
+                            setFpWhDate(v)
+                            const calc = previewMonthlySchedule(v, Number(fpCreditDays) || 30)
+                            if (calc) {
+                              setFpPlanned(calc.plannedDate)
+                              if (fpStatus === 'unscheduled') setFpStatus('planned')
+                            }
+                          }}
+                          className="w-full bg-white border border-[#E6E9EF] rounded-lg px-2.5 py-1.5"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-slate-500 mb-1">月结账期（天）</label>
+                        <input
+                          type="number"
+                          min={0}
+                          disabled={!canEditFp}
+                          value={fpCreditDays}
+                          onChange={(e) => {
+                            const v = e.target.value
+                            setFpCreditDays(v)
+                            const calc = previewMonthlySchedule(fpWhDate, Number(v) || 30)
+                            if (calc) setFpPlanned(calc.plannedDate)
+                          }}
+                          className="w-full bg-white border border-[#E6E9EF] rounded-lg px-2.5 py-1.5"
+                        />
+                      </div>
+                    </div>
+                    {monthlyPreview && (
+                      <div className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5 font-medium">
+                        自动推算：{monthlyPreview.explanation}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-slate-500 mb-1">
-                      计划付款日期{fpStatus === 'planned' && <span className="text-[#E2445C] ml-0.5">*</span>}
-                    </label>
+                    <label className="block text-slate-500 mb-1">预计付款日期（可手调）</label>
                     <input
                       type="date"
-                      disabled={!canEditFp || fpStatus === 'unscheduled'}
+                      disabled={!canEditFp || fpStatus === 'paid'}
                       value={fpPlanned}
                       onChange={(e) => {
                         setFpPlanned(e.target.value)
@@ -1156,25 +1271,21 @@ export const BoardView: React.FC<Props> = ({
                     />
                   </div>
                   <div>
-                    <label className="block text-slate-500 mb-1">实际付款日期</label>
-                    <input
-                      type="date"
-                      disabled={!canEditFp || fpStatus !== 'paid'}
-                      value={fpPaidDate}
-                      onChange={(e) => setFpPaidDate(e.target.value)}
-                      className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 disabled:bg-slate-50"
-                    />
+                    <label className="block text-slate-500 mb-1">实际付款日（点按钮自动记录）</label>
+                    <div className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 bg-slate-50 text-slate-600 font-mono">
+                      {editingPaymentOrder.factory_payment_date || '未付款（点击「确认已付款」记录今日）'}
+                    </div>
                   </div>
                 </div>
 
                 <div>
-                  <label className="block text-slate-500 mb-1">付款备注（如水单号 / 尾款说明）</label>
+                  <label className="block text-slate-500 mb-1">付款备注（水单号 / 申请进度 / 对账说明）</label>
                   <textarea
                     rows={2}
                     disabled={!canEditFp}
                     value={fpNote}
                     onChange={(e) => setFpNote(e.target.value)}
-                    placeholder="填写定金/尾款安排、发票核对情况或打款说明..."
+                    placeholder="填写付款申请单号、水单号或特殊说明..."
                     className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 disabled:bg-slate-50"
                   />
                 </div>
@@ -1192,33 +1303,43 @@ export const BoardView: React.FC<Props> = ({
                 >
                   打开完整订单详情 <ExternalLink className="w-3 h-3" />
                 </button>
-                <div className="flex gap-2">
+                <div className="flex gap-2 flex-wrap justify-end">
                   <button
                     type="button"
                     onClick={() => setEditingPaymentOrder(null)}
-                    className="px-3.5 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg"
+                    className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg"
                   >
                     关闭
                   </button>
                   {canEditFp && (
                     <>
+                      {editingPaymentOrder.factory_payment_status === 'paid' && !editingPaymentOrder.factory_payment_archived && (
+                        <button
+                          type="button"
+                          disabled={savingFp}
+                          onClick={() => saveFactoryPayment({ forcePaid: true, archiveAfter: true })}
+                          className="px-3 py-1.5 text-xs font-medium bg-slate-800 hover:bg-slate-900 text-white rounded-lg inline-flex items-center gap-1"
+                        >
+                          <Archive className="w-3.5 h-3.5" /> 归档此笔付款
+                        </button>
+                      )}
                       {fpStatus !== 'paid' && (
                         <button
                           type="button"
                           disabled={savingFp}
-                          onClick={() => saveFactoryPayment(true)}
+                          onClick={() => saveFactoryPayment({ forcePaid: true })}
                           className="px-3.5 py-1.5 text-xs font-medium bg-[#00C875] hover:bg-emerald-600 text-white rounded-lg"
                         >
-                          {savingFp ? '提交中...' : '标记已付款'}
+                          {savingFp ? '提交中...' : '确认已付款'}
                         </button>
                       )}
                       <button
                         type="button"
                         disabled={savingFp}
-                        onClick={() => saveFactoryPayment(false)}
+                        onClick={() => saveFactoryPayment()}
                         className="px-4 py-1.5 text-xs font-medium bg-[#EA5504] hover:bg-[#D14900] text-white rounded-lg"
                       >
-                        {savingFp ? '保存中...' : '保存'}
+                        {savingFp ? '保存中...' : '保存排期'}
                       </button>
                     </>
                   )}
@@ -1229,154 +1350,163 @@ export const BoardView: React.FC<Props> = ({
         )
       })()}
 
-      {/* ========== 点击节点色块弹出的紧凑编辑弹窗 ========== */}
-      {editingCell && (
-        <div
-          onClick={() => setEditingCell(null)}
-          className="fixed inset-0 z-50 bg-slate-900/35 flex items-center justify-center p-4"
-        >
+      {/* ========== 点击节点色块弹出的统一接力操作与双处留痕弹窗 ========== */}
+      {editingCell && (() => {
+        const ms = editingCell.ms
+        const pathMeta = STAGE_PATH_META[ms.stage_key]
+        const needsReasonForAny = ms.available_actions.some((a) => a.requires_reason)
+        const hasPathAction = ms.available_actions.some((a) => !!a.requires_path)
+        const actionBtnCls = (style: MilestoneAction['style']) => {
+          switch (style) {
+            case 'success':
+              return 'bg-[#00C875] hover:bg-emerald-600 text-white'
+            case 'primary':
+              return 'bg-[#EA5504] hover:bg-[#D14900] text-white'
+            case 'danger':
+              return 'bg-[#E2445C] hover:bg-rose-600 text-white'
+            case 'warning':
+              return 'bg-[#FDAB3D] hover:bg-amber-500 text-white'
+            default:
+              return 'bg-white border border-[#E6E9EF] hover:bg-slate-100 text-slate-700'
+          }
+        }
+        return (
           <div
-            onClick={(e) => e.stopPropagation()}
-            className="bg-white rounded-2xl border border-[#E6E9EF] shadow-xl w-full max-w-md p-5 space-y-4"
+            onClick={() => setEditingCell(null)}
+            className="fixed inset-0 z-50 bg-slate-900/35 flex items-center justify-center p-4"
           >
-            <div className="flex items-start justify-between">
-              <div>
-                <h3 className="text-base font-bold text-slate-900">
-                  {editingCell.ms.stage_name}
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  {editingCell.order.po_contract_no} · {editingCell.order.product_code} · 责任人：{editingCell.ms.owner_name}
-                </p>
-              </div>
-              <button onClick={() => setEditingCell(null)} className="p-1 text-slate-400 hover:bg-slate-100 rounded-lg">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {(editingCell.ms.stage_key === 'contract_sign' ||
-              editingCell.ms.stage_key === 'shipping_docs') && (
-              <div className="text-xs bg-blue-50/80 border border-blue-200 text-blue-900 rounded-lg px-3 py-2 leading-relaxed">
-                <strong>财务独立收口内控：</strong>
-                {editingCell.ms.stage_key === 'contract_sign'
-                  ? '跟单将工厂回签合同提交财务后，统一由财务核对并在系统点击关闭，确保线上状态与线下纸质/档案留痕严格一致，不可随意修改。'
-                  : '跟单集齐全部出运单据提交财务后，统一由财务核对并在系统关闭交单按钮，确保线上状态与线下单据留痕严格一致，不可随意修改。'}
-              </div>
-            )}
-
-            {!editingCell.ms.can_edit && (
-              <div className="text-xs bg-amber-50 border border-amber-200 text-amber-800 rounded-lg px-3 py-2">
-                当前角色（{user.role_label}）仅可查看此节点，无修改权限。
-              </div>
-            )}
-
-            <div className="space-y-3 text-xs">
-              <div>
-                <label className="block text-slate-500 mb-1.5">节点状态</label>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {[
-                    { k: 'pending', label: '进行中', cls: 'bg-[#F1F4F9] text-slate-700' },
-                    { k: 'done', label: '已完成', cls: 'bg-[#00C875] text-white' },
-                    { k: 'issue', label: '异常/红灯', cls: 'bg-[#E2445C] text-white' },
-                    { k: 'na', label: '无需此项', cls: 'bg-slate-200 text-slate-600' },
-                  ].map((opt) => (
-                    <button
-                      key={opt.k}
-                      type="button"
-                      disabled={!editingCell.ms.can_edit}
-                      onClick={() => setMsStatus(opt.k)}
-                      className={`py-2 rounded-lg font-medium transition ${opt.cls} ${
-                        msStatus === opt.k ? 'ring-2 ring-offset-1 ring-slate-900' : 'opacity-70 hover:opacity-100'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="bg-white rounded-2xl border border-[#E6E9EF] shadow-xl w-full max-w-lg p-5 space-y-4 max-h-[90vh] overflow-y-auto"
+            >
+              <div className="flex items-start justify-between gap-2">
                 <div>
-                  <label className="flex items-center justify-between text-slate-500 mb-1">
-                    <span>计划日期（可按单微调）</span>
-                    {editingCell.ms.is_manual_date && editingCell.ms.status !== 'done' && editingCell.ms.status !== 'na' && (
-                      <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-[#FFF3EC] text-[#EA5504] font-medium">
-                        <Lock className="w-2.5 h-2.5" /> 已手调锁定
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="text-base font-bold text-slate-900">{ms.stage_name}</h3>
+                    <span
+                      className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${getPillClass(
+                        ms.traffic_light.light
+                      )}`}
+                    >
+                      {ms.traffic_light.label}
+                    </span>
+                    {ms.reject_count > 0 && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-red-100 text-[#E2445C] font-semibold">
+                        退回 {ms.reject_count} 次
                       </span>
                     )}
-                  </label>
-                  <input
-                    type="date"
-                    disabled={!editingCell.ms.can_edit}
-                    value={msPlanned}
-                    onChange={(e) => setMsPlanned(e.target.value)}
-                    className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 disabled:bg-slate-50"
-                  />
-                  {editingCell.ms.is_manual_date && editingCell.ms.status !== 'done' && editingCell.ms.status !== 'na' ? (
-                    <div className="mt-1 flex items-center justify-between gap-1 text-[10px] text-[#EA5504]">
-                      <span>改 ETD 不自动覆盖</span>
-                      {editingCell.ms.can_edit && (
-                        <button
-                          type="button"
-                          disabled={savingMs}
-                          onClick={unlockMilestoneDate}
-                          className="inline-flex items-center gap-0.5 underline hover:text-[#D14900] font-medium"
-                        >
-                          <Unlock className="w-2.5 h-2.5" />
-                          解锁并按 ETD 重算
-                        </button>
-                      )}
-                    </div>
-                  ) : (
-                    editingCell.ms.can_edit && (
-                      <p className="mt-1 text-[10px] text-slate-400">
-                        手动改期保存后将自动锁定，避免改 ETD 误覆写
-                      </p>
-                    )
-                  )}
+                    {ms.revision_count > 0 && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">
+                        修订 {ms.revision_count} 次
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {editingCell.order.po_contract_no} · {editingCell.order.product_code}
+                  </p>
                 </div>
-                <div>
-                  <label className="block text-slate-500 mb-1">
-                    {editingCell.ms.stage_key === 'artwork_provide' ? '工艺单提供时间（实际日期）' : '实际完成日期'}
-                  </label>
-                  <input
-                    type="date"
-                    disabled={!editingCell.ms.can_edit}
-                    value={msActual}
-                    onChange={(e) => setMsActual(e.target.value)}
-                    className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 disabled:bg-slate-50"
-                  />
-                </div>
+                <button
+                  onClick={() => setEditingCell(null)}
+                  className="p-1 text-slate-400 hover:bg-slate-100 rounded-lg"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
 
-              {STAGE_PATH_META[editingCell.ms.stage_key] && (() => {
-                const pathMeta = STAGE_PATH_META[editingCell.ms.stage_key]
-                const missingRequired = msStatus === 'done' && !msReportPath.trim()
-                return (
+              {/* 当前持球人横幅 */}
+              <div className="bg-[#F6F7FB] border border-[#E6E9EF] rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2">
+                  <UserCheck className="w-4 h-4 text-[#EA5504] shrink-0" />
+                  <span>
+                    当前持球待办：
+                    {ms.status === 'done' ? (
+                      <strong className="text-[#00C875]">已闭环完成（{ms.actual_date || '—'}）</strong>
+                    ) : ms.status === 'na' ? (
+                      <strong className="text-slate-500">无需此项</strong>
+                    ) : (
+                      <strong className="text-slate-900">
+                        {ms.holder_role_label ? `${ms.holder_role_label} · ` : ''}
+                        {ms.holder_name || ms.owner_name}
+                      </strong>
+                    )}
+                  </span>
+                </div>
+                {ms.is_my_turn && (
+                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#EA5504] text-white font-semibold shrink-0">
+                    球在你手上
+                  </span>
+                )}
+              </div>
+
+              {/* 最近退回原因红框提示 */}
+              {ms.last_reject_reason && (
+                <div className="text-xs bg-red-50 border border-red-200 text-red-900 rounded-xl px-3 py-2 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-[#E2445C] shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-semibold text-[#E2445C]">退回原因：</div>
+                    <div className="mt-0.5">{ms.last_reject_reason}</div>
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-3 text-xs">
+                {/* 计划时间（可手工改） + 完成时间（只读系统时间） */}
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="flex items-center justify-between text-slate-500 mb-1">
+                      <span>计划日期（可手工微调）</span>
+                      {ms.is_manual_date && ms.status !== 'done' && ms.status !== 'na' && (
+                        <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-[#FFF3EC] text-[#EA5504] font-medium">
+                          <Lock className="w-2.5 h-2.5" /> 已锁定
+                        </span>
+                      )}
+                    </label>
+                    <input
+                      type="date"
+                      disabled={!ms.can_edit_planned_date}
+                      value={msPlanned}
+                      onChange={(e) => setMsPlanned(e.target.value)}
+                      className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 disabled:bg-slate-50"
+                    />
+                    {ms.is_manual_date && ms.status !== 'done' && ms.status !== 'na' && ms.can_edit_planned_date && (
+                      <button
+                        type="button"
+                        disabled={savingMs}
+                        onClick={unlockMilestoneDate}
+                        className="mt-1 inline-flex items-center gap-0.5 text-[10px] text-[#EA5504] underline hover:text-[#D14900] font-medium"
+                      >
+                        <Unlock className="w-2.5 h-2.5" /> 解锁并按 ETD 恢复倒推
+                      </button>
+                    )}
+                  </div>
+                  <div>
+                    <label className="block text-slate-500 mb-1">完成日期（点击按钮自动记录）</label>
+                    <div className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 bg-slate-50 text-slate-700 font-mono">
+                      {ms.actual_date || (ms.submitted_at ? `交接 ${ms.submitted_at.slice(0, 10)}` : '点击下方按钮自动生成')}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 路径输入框（工艺单 / 产前样 / 第三方检测 / 验货报告） */}
+                {pathMeta && (
                   <div>
                     <label className="block text-slate-600 font-medium mb-1">
                       {pathMeta.label}
-                      <span className="text-[#E2445C] ml-1">*</span>
+                      {hasPathAction && <span className="text-[#E2445C] ml-1">*</span>}
                     </label>
                     <div className="flex gap-1.5">
                       <input
                         type="text"
-                        autoFocus={editingCell.ms.stage_key === 'artwork_provide' && editingCell.ms.can_edit}
-                        disabled={!editingCell.ms.can_edit}
+                        disabled={!ms.can_edit}
                         value={msReportPath}
                         onChange={(e) => setMsReportPath(e.target.value)}
                         placeholder={pathMeta.placeholder}
-                        className={`flex-1 border rounded-lg px-2.5 py-1.5 font-mono text-xs disabled:bg-slate-50 focus:outline-none ${
-                          missingRequired
-                            ? 'border-[#E2445C] bg-red-50/40 focus:border-[#E2445C]'
-                            : 'border-[#E6E9EF] focus:border-[#EA5504]'
-                        }`}
+                        className="flex-1 border border-[#E6E9EF] focus:border-[#EA5504] rounded-lg px-2.5 py-1.5 font-mono text-xs disabled:bg-slate-50 focus:outline-none"
                       />
                       {msReportPath && (
                         <button
                           type="button"
-                          onClick={(e) =>
-                            copyLanPath(e, msReportPath, pathMeta.label.replace('（闭环必填）', ''))
-                          }
+                          onClick={(e) => copyLanPath(e, msReportPath, pathMeta.label)}
                           className="px-2.5 rounded-lg border border-[#E6E9EF] text-slate-600 hover:bg-slate-50"
                           title="复制路径"
                         >
@@ -1384,104 +1514,129 @@ export const BoardView: React.FC<Props> = ({
                         </button>
                       )}
                     </div>
-                    {missingRequired && (
-                      <p className="text-[11px] text-[#E2445C] mt-1">
-                        仅在填写路径后才可标记「已完成」闭环（兼容局域网路径、共享盘或 URL）。
-                      </p>
-                    )}
                   </div>
-                )
-              })()}
+                )}
 
-              {editingCell.ms.stage_key === 'artwork_send_factory' && (() => {
-                const provideMs = editingCell.order.milestones.find((m) => m.stage_key === 'artwork_provide')
-                const provideDone = !provideMs || provideMs.status === 'done' || provideMs.status === 'na'
-                return (
-                  <div className="space-y-2">
-                    {!provideDone && (
-                      <div className="text-[11px] bg-amber-50 border border-amber-200 text-amber-800 rounded-lg px-3 py-2">
-                        业务尚未完成第一步「工艺单提供」，需待业务提供工艺单及内部路径后方可闭环发送工厂。
-                      </div>
-                    )}
-                    {editingCell.order.artwork_path && (
-                      <div className="bg-emerald-50/70 border border-emerald-200 rounded-lg px-3 py-2 flex items-center justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="text-[10px] text-emerald-700 font-medium">业务提供的工艺单内部路径</div>
-                          <div className="text-[11px] font-mono text-slate-800 truncate">{editingCell.order.artwork_path}</div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={(e) => copyLanPath(e, editingCell.order.artwork_path, '工艺单路径')}
-                          className="shrink-0 px-2 py-1 rounded bg-[#00C875] text-white text-[11px] font-medium inline-flex items-center gap-1"
-                        >
-                          <Copy className="w-3 h-3" /> 复制
-                        </button>
-                      </div>
-                    )}
+                {/* 退回 / 修订原因框（有退回/重开/改版按钮时显示） */}
+                {needsReasonForAny && (
+                  <div>
+                    <label className="block text-slate-600 font-medium mb-1">
+                      退回 / 修订 / 异常原因<span className="text-slate-400 font-normal ml-1">（点退回/重开/改版时必填）</span>
+                    </label>
+                    <input
+                      type="text"
+                      value={msReason}
+                      onChange={(e) => setMsReason(e.target.value)}
+                      placeholder="例如：缺外箱条码/合同漏盖骑缝章/产前样尺寸超差..."
+                      className="w-full border border-[#E6E9EF] focus:border-[#EA5504] rounded-lg px-2.5 py-1.5 text-xs focus:outline-none"
+                    />
                   </div>
-                )
-              })()}
+                )}
 
-              <div>
-                <label className="block text-slate-500 mb-1">节点备注 / 异常说明</label>
-                <textarea
-                  rows={2}
-                  disabled={!editingCell.ms.can_edit}
-                  value={msNote}
-                  onChange={(e) => setMsNote(e.target.value)}
-                  placeholder="填写工厂反馈、测试结果或延期说明..."
-                  className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 disabled:bg-slate-50"
-                />
-              </div>
-            </div>
+                <div>
+                  <label className="block text-slate-500 mb-1">节点备注 / 工厂进展</label>
+                  <textarea
+                    rows={2}
+                    disabled={!ms.can_edit}
+                    value={msNote}
+                    onChange={(e) => setMsNote(e.target.value)}
+                    placeholder="填写工厂对接进展或补充说明..."
+                    className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 disabled:bg-slate-50"
+                  />
+                </div>
 
-            <div className="flex items-center justify-between pt-2 border-t border-[#E6E9EF]">
-              <button
-                type="button"
-                onClick={() => {
-                  const oid = editingCell.order.id
-                  setEditingCell(null)
-                  onSelectOrder(oid)
-                }}
-                className="text-xs text-[#0073EA] hover:underline flex items-center gap-1"
-              >
-                打开完整订单详情 <ExternalLink className="w-3 h-3" />
-              </button>
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => setEditingCell(null)}
-                  className="px-3.5 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg"
-                >
-                  关闭
-                </button>
-                {editingCell.ms.can_edit && (
-                  <>
-                    {editingCell.ms.stage_key === 'artwork_provide' && msStatus !== 'done' && (
+                {/* 接力动作按钮区 */}
+                {ms.available_actions.length > 0 && (
+                  <div className="pt-1 flex flex-wrap gap-2">
+                    {ms.available_actions.map((act) => (
                       <button
+                        key={act.action}
                         type="button"
                         disabled={savingMs}
-                        onClick={() => saveMilestone(true)}
-                        className="px-3.5 py-1.5 text-xs font-medium bg-[#00C875] hover:bg-emerald-600 text-white rounded-lg"
+                        onClick={() => executeMilestoneAction(act)}
+                        className={`px-3.5 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition shadow-sm ${actionBtnCls(
+                          act.style
+                        )}`}
                       >
-                        {savingMs ? '提交中...' : '提供并闭环'}
+                        <Send className="w-3.5 h-3.5" />
+                        {savingMs ? '提交中...' : act.label}
                       </button>
-                    )}
+                    ))}
+                  </div>
+                )}
+
+                {ms.available_actions.length === 0 && !ms.can_edit_planned_date && (
+                  <div className="text-xs bg-slate-50 border border-[#E6E9EF] text-slate-500 rounded-lg px-3 py-2">
+                    当前球不在你手上（当前持球：{ms.holder_name || '已闭环'}），当前仅可查看流转留痕。
+                  </div>
+                )}
+              </div>
+
+              {/* 双处留痕：本节点专属流转记录 */}
+              <div className="pt-3 border-t border-[#E6E9EF] space-y-2">
+                <div className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5 text-[#EA5504]" />
+                  本节点流转与修改留痕（同步记入订单全局时间线）
+                </div>
+                {loadingMsLogs ? (
+                  <div className="text-[11px] text-slate-400 py-2">加载本节点留痕...</div>
+                ) : msLogs.length === 0 ? (
+                  <div className="text-[11px] text-slate-400 py-2">暂无流转修改记录。</div>
+                ) : (
+                  <div className="max-h-36 overflow-y-auto space-y-2 border-l-2 border-[#E6E9EF] ml-1.5 pl-3 pr-1">
+                    {msLogs.map((log) => (
+                      <div key={log.id} className="text-[11px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-800">
+                            {log.action} · <span className="font-normal text-slate-500">{log.actor_name}</span>
+                          </span>
+                          <span className="text-[10px] text-slate-400 shrink-0">
+                            {log.created_at ? log.created_at.replace('T', ' ').slice(5, 16) : ''}
+                          </span>
+                        </div>
+                        {log.new_value && <div className="text-slate-600 mt-0.5">{log.new_value}</div>}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between pt-2 border-t border-[#E6E9EF]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const oid = editingCell.order.id
+                    setEditingCell(null)
+                    onSelectOrder(oid)
+                  }}
+                  className="text-xs text-[#0073EA] hover:underline flex items-center gap-1"
+                >
+                  打开完整订单详情 <ExternalLink className="w-3 h-3" />
+                </button>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingCell(null)}
+                    className="px-3.5 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg"
+                  >
+                    关闭
+                  </button>
+                  {ms.can_edit_planned_date && (
                     <button
                       type="button"
                       disabled={savingMs}
-                      onClick={() => saveMilestone(false)}
-                      className="px-4 py-1.5 text-xs font-medium bg-[#EA5504] hover:bg-[#D14900] text-white rounded-lg"
+                      onClick={saveMilestonePlanOnly}
+                      className="px-3.5 py-1.5 text-xs font-medium border border-[#EA5504] text-[#EA5504] hover:bg-[#FFF3EC] rounded-lg"
                     >
-                      {savingMs ? '保存中...' : '保存并留痕'}
+                      仅保存计划日/备注
                     </button>
-                  </>
-                )}
+                  )}
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      )}
+        )
+      })()}
     </div>
   )
 }

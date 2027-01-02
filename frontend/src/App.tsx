@@ -58,6 +58,7 @@ export default function App() {
   const [deptFilter, setDeptFilter] = useState('ALL')
   const [severityFilter, setSeverityFilter] = useState('')
   const [groupMode, setGroupMode] = useState<'urgency' | 'department' | 'customer' | 'supplier'>('urgency')
+  const [focusMode, setFocusMode] = useState<'global' | 'my_todo'>('global')
 
   // 数据态
   const [orders, setOrders] = useState<OrderItem[]>([])
@@ -128,6 +129,7 @@ export default function App() {
   useEffect(() => {
     if (!user) return
     setNav('board')
+    setFocusMode('global')
     loadMeta()
   }, [user?.id])
 
@@ -298,43 +300,90 @@ export default function App() {
             </div>
           </div>
 
-          {/* 看板视角二级页签（总看板 / 按分司 / 按客户 / 按供应商） */}
-          {nav === 'board' && (
-            <div className="px-4 md:px-6 flex items-center justify-between border-t border-[#F1F3F6] text-xs overflow-x-auto">
-              <div className="flex items-center gap-5">
-                {[
-                  { k: 'urgency', label: '总看板（按交期急迫度）' },
-                  { k: 'department', label: '按分司看板' },
-                  { k: 'customer', label: '按客户维度' },
-                  { k: 'supplier', label: '按供应商维度' },
-                ].map((tab) => (
-                  <button
-                    key={tab.k}
-                    onClick={() => setGroupMode(tab.k as any)}
-                    className={`py-2.5 border-b-2 whitespace-nowrap transition ${
-                      groupMode === tab.k
-                        ? 'border-[#EA5504] text-[#EA5504] font-semibold'
-                        : 'border-transparent text-slate-500 hover:text-slate-800'
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
+          {/* 看板视角二级页签（总看板 / 按分司 / 按客户 / 按供应商 + 全局/我的待办切换） */}
+          {nav === 'board' && (() => {
+            const showFocusSwitch = ['sales', 'merchandiser', 'qa', 'finance'].includes(user.role)
+            const myTodoOrdersCount = orders.filter((o) => (o.my_todo_count || 0) > 0).length
+            return (
+              <div className="px-4 md:px-6 flex items-center justify-between gap-3 border-t border-[#F1F3F6] text-xs overflow-x-auto">
+                <div className="flex items-center gap-5">
+                  {[
+                    { k: 'urgency', label: '总看板（按交期急迫度）' },
+                    { k: 'department', label: '按分司看板' },
+                    { k: 'customer', label: '按客户维度' },
+                    { k: 'supplier', label: '按供应商维度' },
+                  ].map((tab) => (
+                    <button
+                      key={tab.k}
+                      onClick={() => setGroupMode(tab.k as any)}
+                      className={`py-2.5 border-b-2 whitespace-nowrap transition ${
+                        groupMode === tab.k
+                          ? 'border-[#EA5504] text-[#EA5504] font-semibold'
+                          : 'border-transparent text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-2.5 py-1.5 shrink-0">
+                  {showFocusSwitch && (
+                    <div className="inline-flex items-center bg-[#F6F7FB] border border-[#E6E9EF] rounded-xl p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setFocusMode('global')}
+                        className={`px-2.5 py-1 rounded-lg font-medium transition ${
+                          focusMode === 'global'
+                            ? 'bg-white text-slate-900 shadow-sm'
+                            : 'text-slate-500 hover:text-slate-800'
+                        }`}
+                      >
+                        {user.role === 'qa'
+                          ? '全部品质节点'
+                          : user.role === 'finance'
+                          ? '全部财务节点'
+                          : '全局进度'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setFocusMode('my_todo')}
+                        className={`px-2.5 py-1 rounded-lg font-medium transition inline-flex items-center gap-1 ${
+                          focusMode === 'my_todo'
+                            ? 'bg-[#EA5504] text-white shadow-sm'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        <span>只看我的待办</span>
+                        <span
+                          className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                            focusMode === 'my_todo'
+                              ? 'bg-white/25 text-white'
+                              : myTodoOrdersCount > 0
+                              ? 'bg-[#E2445C] text-white'
+                              : 'bg-slate-200 text-slate-500'
+                          }`}
+                        >
+                          {myTodoOrdersCount}
+                        </span>
+                      </button>
+                    </div>
+                  )}
+                  <div className="hidden xl:flex items-center gap-2 text-[11px] text-slate-400">
+                    <span>
+                      当前视角：
+                      {user.role === 'sales'
+                        ? `${user.department}专属看板`
+                        : user.role === 'qa'
+                        ? '品质专属视角（仅品质4节点）'
+                        : user.role === 'finance'
+                        ? '财务专属视角（合同/交单/付款）'
+                        : '全公司全局监控'}
+                    </span>
+                  </div>
+                </div>
               </div>
-              <div className="hidden lg:flex items-center gap-2 text-[11px] text-slate-400">
-                <span>
-                  当前视角：
-                  {user.role === 'sales'
-                    ? `${user.department}专属看板`
-                    : user.role === 'qa'
-                    ? '品质专属视角（全公司 · 仅品质节点）'
-                    : user.role === 'finance'
-                    ? '财务专属视角（全公司 · 合同/交单/付款）'
-                    : '全公司订单协同'}
-                </span>
-              </div>
-            </div>
-          )}
+            )
+          })()}
         </header>
 
         {/* 手机端下拉菜单 */}
@@ -372,6 +421,7 @@ export default function App() {
               orders={orders}
               kpis={kpis}
               groupMode={groupMode}
+              focusMode={nav === 'board' ? focusMode : 'global'}
               archivedView={nav === 'archived'}
               onSelectOrder={(id) => setSelectedOrderId(id)}
               onRefresh={() => loadOrders(nav === 'archived')}

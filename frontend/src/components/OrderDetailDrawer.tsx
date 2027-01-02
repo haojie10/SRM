@@ -18,6 +18,7 @@ import {
   RefreshCw,
 } from 'lucide-react'
 import { api } from '../api'
+import { previewMonthlySchedule } from '../paymentRules'
 import { OrderAlertItem, OrderItem, QualityPathField, UserInfo } from '../types'
 
 const QUALITY_PATH_META: Record<QualityPathField, { label: string; placeholder: string }> = {
@@ -56,8 +57,12 @@ export const OrderDetailDrawer: React.FC<Props> = ({
 
   // 可编辑表单态
   const [etdInput, setEtdInput] = useState('')
+  const [etdReasonInput, setEtdReasonInput] = useState('')
   const [artworkPathInput, setArtworkPathInput] = useState('')
-  const [artworkProvideDateInput, setArtworkProvideDateInput] = useState('')
+  const [artworkActionReason, setArtworkActionReason] = useState('')
+  const [financeRejectStage, setFinanceRejectStage] = useState<'contract_sign' | 'shipping_docs' | null>(null)
+  const [financeRejectReason, setFinanceRejectReason] = useState('')
+  const [logFilter, setLogFilter] = useState<'all' | 'key'>('all')
   const [editingPacking, setEditingPacking] = useState(false)
   const [cartonsInput, setCartonsInput] = useState('')
   const [pcsPerCtnInput, setPcsPerCtnInput] = useState('')
@@ -71,9 +76,12 @@ export const OrderDetailDrawer: React.FC<Props> = ({
   const [inspectionStatus, setInspectionStatus] = useState<'pending' | 'passed' | 'failed'>('pending')
   const [qcNotes, setQcNotes] = useState('')
   const [specialFlag, setSpecialFlag] = useState(false)
+  const [fpType, setFpType] = useState<'cod' | 'monthly' | 'deposit_balance'>('cod')
+  const [fpCreditDays, setFpCreditDays] = useState('30')
+  const [fpWhDate, setFpWhDate] = useState('')
+  const [fpDepositPaid, setFpDepositPaid] = useState(false)
   const [fpStatus, setFpStatus] = useState<'unscheduled' | 'planned' | 'paid'>('unscheduled')
   const [fpPlanned, setFpPlanned] = useState('')
-  const [fpPaidDate, setFpPaidDate] = useState('')
   const [fpNote, setFpNote] = useState('')
   const [saving, setSaving] = useState(false)
   const [toast, setToast] = useState('')
@@ -100,9 +108,11 @@ export const OrderDetailDrawer: React.FC<Props> = ({
       const data: OrderItem = await api.getOrder(orderId)
       setOrder(data)
       setEtdInput(data.etd || '')
+      setEtdReasonInput('')
       setArtworkPathInput(data.artwork_path || '')
-      const awProvideMs = data.milestones.find((m) => m.stage_key === 'artwork_provide')
-      setArtworkProvideDateInput(awProvideMs?.actual_date || new Date().toISOString().slice(0, 10))
+      setArtworkActionReason('')
+      setFinanceRejectStage(null)
+      setFinanceRejectReason('')
       setCartonsInput(data.cartons != null ? String(data.cartons) : '')
       setPcsPerCtnInput(data.pcs_per_ctn != null ? String(data.pcs_per_ctn) : '')
       setUnitGwInput(data.unit_gw != null ? String(data.unit_gw) : '')
@@ -115,9 +125,12 @@ export const OrderDetailDrawer: React.FC<Props> = ({
       setInspectionStatus(data.inspection_status)
       setQcNotes(data.qc_notes || '')
       setSpecialFlag(data.is_special_concession)
+      setFpType(data.factory_payment_type || 'cod')
+      setFpCreditDays(String(data.factory_payment_credit_days || 30))
+      setFpWhDate(data.warehouse_in_date || '')
+      setFpDepositPaid(Boolean(data.factory_deposit_paid))
       setFpStatus(data.factory_payment_status || 'unscheduled')
       setFpPlanned(data.factory_payment_planned_date || '')
-      setFpPaidDate(data.factory_payment_date || '')
       setFpNote(data.factory_payment_note || '')
     } finally {
       setLoading(false)
@@ -151,16 +164,30 @@ export const OrderDetailDrawer: React.FC<Props> = ({
   const canEditFactoryPayment = user.role === 'admin' || user.role === 'supply_manager' || user.role === 'merchandiser'
   const canArchive = user.role === 'admin' || user.role === 'supply_manager' || user.role === 'merchandiser'
 
-  const handleConfirmFinanceMilestone = async (stageKey: 'contract_sign' | 'shipping_docs') => {
+  const handleFinanceMilestoneAction = async (
+    stageKey: 'contract_sign' | 'shipping_docs',
+    action: 'approve' | 'reject'
+  ) => {
     if (!order) return
+    if (action === 'reject' && !financeRejectReason.trim()) {
+      showToast('退回跟单补件时必须填写原因')
+      return
+    }
     setSaving(true)
     try {
-      await api.updateMilestone(order.id, stageKey, { status: 'done' })
+      await api.updateMilestone(order.id, stageKey, {
+        action,
+        reason: action === 'reject' ? financeRejectReason.trim() : undefined,
+      })
       showToast(
-        stageKey === 'contract_sign'
+        action === 'reject'
+          ? '已退回跟单补件并写入留痕'
+          : stageKey === 'contract_sign'
           ? '财务已确认收到工厂回签合同并闭环留痕'
           : '财务已确认收到出运交单并闭环留痕'
       )
+      setFinanceRejectStage(null)
+      setFinanceRejectReason('')
       await load()
       onChanged()
     } catch (e: any) {
@@ -224,9 +251,17 @@ export const OrderDetailDrawer: React.FC<Props> = ({
 
   const handleSaveEtd = async () => {
     if (!order) return
+    const isSecondaryChange = Boolean(order.etd) && etdInput !== (order.etd || '')
+    if (isSecondaryChange && !etdReasonInput.trim()) {
+      showToast('修改已有外销 ETD 时必须填写变更原因')
+      return
+    }
     setSaving(true)
     try {
-      const updated: OrderItem = await api.updateOrder(order.id, { etd: etdInput || null })
+      const updated: OrderItem = await api.updateOrder(order.id, {
+        etd: etdInput || null,
+        etd_change_reason: etdReasonInput.trim() || undefined,
+      })
       const hasEtdReview = updated.open_alerts.some((a) => a.alert_type === 'etd_changed_review')
       const lockedCount = updated.milestones.filter(
         (m) => m.is_manual_date && m.status !== 'done' && m.status !== 'na'
@@ -262,43 +297,33 @@ export const OrderDetailDrawer: React.FC<Props> = ({
     }
   }
 
-  const handleSaveArtworkProvide = async (markDone: boolean) => {
+  const handleArtworkAction = async (action: 'submit' | 'approve' | 'reject' | 'revise_artwork') => {
     if (!order) return
     const trimmedPath = artworkPathInput.trim()
-    if (markDone && !trimmedPath) {
-      showToast('闭环「工艺单提供」前，必须先填写工艺单内部路径')
+    if ((action === 'submit' || action === 'revise_artwork') && !trimmedPath) {
+      showToast('请先填写工艺单内部路径')
+      return
+    }
+    if ((action === 'reject' || action === 'revise_artwork') && !artworkActionReason.trim()) {
+      showToast(action === 'reject' ? '退回业务修改必须填写退回原因' : '更新新版工艺单必须填写变更说明')
       return
     }
     setSaving(true)
     try {
-      const awProvideMs = order.milestones.find((m) => m.stage_key === 'artwork_provide')
-      if (awProvideMs) {
-        const targetStatus = markDone ? 'done' : awProvideMs.status
-        await api.updateMilestone(order.id, 'artwork_provide', {
-          status: targetStatus,
-          actual_date: markDone ? artworkProvideDateInput || new Date().toISOString().slice(0, 10) : artworkProvideDateInput || null,
-          artwork_path: trimmedPath,
-        })
-        showToast(markDone ? '工艺单已提供并闭环，已通知跟单发送工厂' : '工艺单信息已保存')
-      } else {
-        await api.updateOrder(order.id, { artwork_path: trimmedPath })
-        showToast('工艺单内部路径已保存')
-      }
-      await load()
-      onChanged()
-    } catch (e: any) {
-      showToast(e.message)
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  const handleConfirmArtworkSent = async () => {
-    if (!order) return
-    setSaving(true)
-    try {
-      await api.updateMilestone(order.id, 'artwork_send_factory', { status: 'done' })
-      showToast('已确认工艺单发送工厂，催发警示已自动闭环')
+      await api.updateMilestone(order.id, 'artwork', {
+        action,
+        artwork_path: trimmedPath || undefined,
+        reason: artworkActionReason.trim() || undefined,
+      })
+      showToast(
+        action === 'submit'
+          ? '工艺单已提交（系统自动记录今日时间），球已转交跟单发工厂'
+          : action === 'approve'
+          ? '已确认工艺单发送工厂并闭环'
+          : action === 'reject'
+          ? '已退回业务修改，业务端已重新亮红灯'
+          : '已更新新版工艺单路径，球已重新转交跟单重发工厂'
+      )
       await load()
       onChanged()
     } catch (e: any) {
@@ -334,32 +359,34 @@ export const OrderDetailDrawer: React.FC<Props> = ({
     }
   }
 
-  const handleSaveFactoryPayment = async (forcePaid = false) => {
+  const handleSaveFactoryPayment = async (opts?: { forcePaid?: boolean; archiveAfter?: boolean }) => {
     if (!order) return
-    const targetStatus = forcePaid ? 'paid' : fpStatus
-    if (targetStatus === 'planned' && !fpPlanned) {
-      showToast('标记为「计划付款」时，必须选择计划付款日期')
+    const targetStatus = opts?.forcePaid ? 'paid' : fpStatus
+    if (targetStatus === 'planned' && !fpPlanned && !(fpType !== 'cod' && fpWhDate)) {
+      showToast('标记为「计划付款」时，请先填写计划付款日期（月结可填进仓日自动推算）')
       return
     }
     setSaving(true)
     try {
-      await api.updateOrder(order.id, {
+      const payload: Record<string, any> = {
+        factory_payment_type: fpType,
+        factory_payment_credit_days: fpType === 'cod' ? null : Number(fpCreditDays) || 30,
+        warehouse_in_date: fpWhDate || null,
+        factory_deposit_paid: fpType === 'deposit_balance' ? fpDepositPaid : false,
         factory_payment_status: targetStatus,
         factory_payment_planned_date: targetStatus === 'unscheduled' ? null : fpPlanned || null,
-        factory_payment_date:
-          targetStatus === 'paid'
-            ? fpPaidDate || new Date().toISOString().slice(0, 10)
-            : targetStatus === 'unscheduled'
-            ? null
-            : fpPaidDate || null,
         factory_payment_note: fpNote.trim(),
-      })
+      }
+      if (opts?.archiveAfter !== undefined) {
+        payload.factory_payment_archived = opts.archiveAfter
+      }
+      await api.updateOrder(order.id, payload)
       showToast(
-        targetStatus === 'paid'
-          ? '工厂付款已登记为「已付款」并写入时间线'
-          : targetStatus === 'planned'
-          ? `已保存计划付款日期：${fpPlanned}`
-          : '工厂付款已重置为待排期'
+        opts?.archiveAfter
+          ? '该笔工厂付款已归档'
+          : targetStatus === 'paid'
+          ? '工厂付款已登记为「已付款」（系统自动记录今日）并写入时间线'
+          : '工厂付款排期已保存并写入时间线'
       )
       await load()
       onChanged()
@@ -686,42 +713,63 @@ export const OrderDetailDrawer: React.FC<Props> = ({
                   </div>
                 )}
 
-                {/* ETD 业务维护行 */}
-                <div className="pt-3 border-t border-[#E6E9EF] flex flex-wrap items-end justify-between gap-3">
-                  <div className="flex flex-wrap items-center gap-4 text-xs">
-                    <div>
-                      <span className="text-slate-400 block mb-1">
-                        外销 ETD（业务维护 · 基准日）
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        <input
-                          type="date"
-                          value={etdInput}
-                          disabled={!canEditEtd}
-                          onChange={(e) => setEtdInput(e.target.value)}
-                          className="bg-white border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 text-xs disabled:bg-slate-100 focus:border-[#EA5504] focus:outline-none"
-                        />
-                        {canEditEtd && (
-                          <button
-                            onClick={handleSaveEtd}
-                            disabled={saving}
-                            className="px-3 py-1.5 rounded-lg bg-[#EA5504] hover:bg-[#D14900] text-white text-xs font-medium"
-                          >
-                            保存 ETD
-                          </button>
-                        )}
+                {/* ETD 业务维护行（已有 ETD 二次修改必填变更原因，追踪偏移次数） */}
+                <div className="pt-3 border-t border-[#E6E9EF] space-y-2">
+                  <div className="flex flex-wrap items-end justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-4 text-xs">
+                      <div>
+                        <span className="text-slate-400 flex items-center gap-1.5 mb-1">
+                          <span>外销 ETD（业务维护 · 基准日）</span>
+                          {(order.etd_change_count || 0) > 0 && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">
+                              已改 {order.etd_change_count} 次{order.initial_etd ? ` · 初版 ${order.initial_etd}` : ''}
+                            </span>
+                          )}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="date"
+                            value={etdInput}
+                            disabled={!canEditEtd}
+                            onChange={(e) => setEtdInput(e.target.value)}
+                            className="bg-white border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 text-xs disabled:bg-slate-100 focus:border-[#EA5504] focus:outline-none"
+                          />
+                          {canEditEtd && (
+                            <button
+                              onClick={handleSaveEtd}
+                              disabled={saving}
+                              className="px-3 py-1.5 rounded-lg bg-[#EA5504] hover:bg-[#D14900] text-white text-xs font-medium"
+                            >
+                              保存 ETD
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div>
+                        <span className="text-slate-400 block mb-1">工厂交期（无ETD时倒推基准）</span>
+                        <span className="font-semibold text-slate-800 text-sm">
+                          {order.factory_delivery_date || '—'}
+                        </span>
                       </div>
                     </div>
-                    <div>
-                      <span className="text-slate-400 block mb-1">工厂交期（无ETD时倒推基准）</span>
-                      <span className="font-semibold text-slate-800 text-sm">
-                        {order.factory_delivery_date || '—'}
-                      </span>
+                    <div className="text-[11px] text-slate-500">
+                      当前倒推基准：<strong className="text-[#EA5504]">{order.base_date_source}</strong> ({order.base_delivery_date || '未定'})
                     </div>
                   </div>
-                  <div className="text-[11px] text-slate-500">
-                    当前倒推基准：<strong className="text-[#EA5504]">{order.base_date_source}</strong> ({order.base_delivery_date || '未定'})
-                  </div>
+                  {canEditEtd && order.etd && etdInput !== (order.etd || '') && (
+                    <div className="bg-[#FFF9F5] border border-[#FFE4D4] rounded-lg p-2 text-xs">
+                      <label className="block text-[11px] font-medium text-[#EA5504] mb-1">
+                        二次修改 ETD 必须填写变更原因<span className="text-[#E2445C] ml-0.5">*</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={etdReasonInput}
+                        onChange={(e) => setEtdReasonInput(e.target.value)}
+                        placeholder="例如：客户邮件要求提前 7 天出货 / 船公司甩柜推迟一周..."
+                        className="w-full bg-white border border-[#EA5504]/40 rounded-lg px-2.5 py-1.5 text-xs focus:outline-none"
+                      />
+                    </div>
+                  )}
                 </div>
 
                 {/* 手调锁定节点状态条 & 跟单一键按最新交期重算入口 */}
@@ -760,29 +808,36 @@ export const OrderDetailDrawer: React.FC<Props> = ({
                   )
                 })()}
 
-                {/* 工艺单提供行（第一步 · 业务填写时间与内部路径，闭环后催促跟单发工厂；品质与财务端口隐藏） */}
+                {/* 工艺单单节点接力卡片（业务放路径提交 → 跟单发厂闭环或退回业务；品质与财务端口隐藏） */}
                 {!isQa && !isFinance && (() => {
-                  const awProvideMs = order.milestones.find((m) => m.stage_key === 'artwork_provide')
-                  const awDone = awProvideMs?.status === 'done'
+                  const awMs = order.milestones.find((m) => m.stage_key === 'artwork')
+                  if (!awMs) return null
+                  const canSubmitAw = awMs.available_actions.some((a) => a.action === 'submit')
+                  const canApproveAw = awMs.available_actions.some((a) => a.action === 'approve')
+                  const canRejectAw = awMs.available_actions.some((a) => a.action === 'reject')
+                  const canReviseAw = awMs.available_actions.some((a) => a.action === 'revise_artwork')
+                  const canEditPath = canSubmitAw || canReviseAw || user.role === 'admin'
                   return (
                     <div className="pt-3 border-t border-[#E6E9EF] space-y-2 text-xs">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-slate-600 font-medium">
-                            工艺单提供（第一步 · 业务维护）
-                          </span>
+                          <span className="text-slate-700 font-semibold">工艺单（业务 → 跟单接力）</span>
                           <span
                             className={`text-[10px] px-2 py-0.5 rounded-full font-medium ${
-                              awDone
+                              awMs.status === 'done'
                                 ? 'bg-emerald-100 text-emerald-700'
-                                : 'bg-amber-100 text-amber-800'
+                                : awMs.status === 'rejected'
+                                ? 'bg-red-100 text-[#E2445C]'
+                                : awMs.status === 'in_review'
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-slate-200 text-slate-700'
                             }`}
                           >
-                            {awDone ? `已提供 · ${awProvideMs?.actual_date || ''}` : '待业务提供'}
+                            {awMs.traffic_light.label}
                           </span>
-                          {awProvideMs?.planned_date && !awDone && (
-                            <span className="text-[11px] text-slate-400">
-                              计划：{awProvideMs.planned_date}
+                          {awMs.holder_name && awMs.status !== 'done' && (
+                            <span className="text-[11px] text-slate-500">
+                              持球：{awMs.holder_role_label}·{awMs.holder_name}
                             </span>
                           )}
                         </div>
@@ -802,50 +857,82 @@ export const OrderDetailDrawer: React.FC<Props> = ({
                               onClick={() => handleCopyPath(order.artwork_path, 'artwork_path')}
                               className="px-2.5 py-1.5 rounded-lg bg-[#00C875] hover:bg-emerald-600 text-white text-xs font-medium inline-flex items-center gap-1"
                             >
-                              {copiedPathKey === 'artwork_path' ? (
-                                <Check className="w-3.5 h-3.5" />
-                              ) : (
-                                <Copy className="w-3.5 h-3.5" />
-                              )}
+                              {copiedPathKey === 'artwork_path' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                               {copiedPathKey === 'artwork_path' ? '已复制' : '复制路径'}
                             </button>
                           )
                         )}
                       </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
-                        <div className="sm:col-span-4">
-                          <span className="text-slate-400 block mb-1">工艺单提供时间</span>
-                          <input
-                            type="date"
-                            value={awDone || canEditEtd ? artworkProvideDateInput : ''}
-                            disabled={!canEditEtd}
-                            onChange={(e) => setArtworkProvideDateInput(e.target.value)}
-                            className="w-full bg-white border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 text-xs disabled:bg-slate-100 focus:border-[#EA5504] focus:outline-none"
-                          />
+
+                      {awMs.last_reject_reason && (
+                        <div className="bg-red-50 border border-red-200 text-red-900 rounded-lg px-2.5 py-1.5 text-[11px]">
+                          <strong>跟单退回原因：</strong>{awMs.last_reject_reason}
                         </div>
-                        <div className="sm:col-span-8">
-                          <span className="text-slate-400 block mb-1">
-                            工艺单内部路径<span className="text-[#E2445C] ml-0.5">*</span>
-                          </span>
-                          <div className="flex items-center gap-1.5">
-                            <input
-                              type="text"
-                              value={artworkPathInput}
-                              disabled={!canEditEtd}
-                              onChange={(e) => setArtworkPathInput(e.target.value)}
-                              placeholder="例如：\\fileserver\share\Artwork\2027\工艺单.pdf"
-                              className="flex-1 bg-white border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 font-mono text-xs disabled:bg-slate-100 focus:border-[#EA5504] focus:outline-none"
-                            />
-                            {canEditEtd && (
-                              <button
-                                onClick={() => handleSaveArtworkProvide(true)}
-                                disabled={saving}
-                                className="px-3 py-1.5 rounded-lg bg-[#EA5504] hover:bg-[#D14900] text-white text-xs font-medium shrink-0"
-                              >
-                                {awDone ? '更新路径/时间' : '提供并闭环'}
-                              </button>
-                            )}
-                          </div>
+                      )}
+
+                      <div className="space-y-2">
+                        <input
+                          type="text"
+                          value={artworkPathInput}
+                          disabled={!canEditPath}
+                          onChange={(e) => setArtworkPathInput(e.target.value)}
+                          placeholder="例如：\\fileserver\share\Artwork\2027\工艺单.pdf"
+                          className="w-full bg-white border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 font-mono text-xs disabled:bg-slate-100 focus:border-[#EA5504] focus:outline-none"
+                        />
+                        {(canRejectAw || canReviseAw) && (
+                          <input
+                            type="text"
+                            value={artworkActionReason}
+                            onChange={(e) => setArtworkActionReason(e.target.value)}
+                            placeholder={
+                              canRejectAw
+                                ? '退回业务修改时必填原因（如：缺外箱条码/尺寸冲突）...'
+                                : '更新新版工艺单时必填变更说明（提交后自动催跟单重发厂）...'
+                            }
+                            className="w-full bg-white border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 text-xs focus:border-[#EA5504] focus:outline-none"
+                          />
+                        )}
+                        <div className="flex flex-wrap gap-2 justify-end">
+                          {canSubmitAw && (
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => handleArtworkAction('submit')}
+                              className="px-3 py-1.5 rounded-lg bg-[#EA5504] hover:bg-[#D14900] text-white text-xs font-medium"
+                            >
+                              {awMs.status === 'rejected' ? '修改完成·重新提交' : '确认已提供工艺单'}
+                            </button>
+                          )}
+                          {canApproveAw && (
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => handleArtworkAction('approve')}
+                              className="px-3 py-1.5 rounded-lg bg-[#00C875] hover:bg-emerald-600 text-white text-xs font-medium"
+                            >
+                              确认已发工厂(闭环)
+                            </button>
+                          )}
+                          {canRejectAw && (
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => handleArtworkAction('reject')}
+                              className="px-3 py-1.5 rounded-lg bg-[#E2445C] hover:bg-rose-600 text-white text-xs font-medium"
+                            >
+                              退回业务修改
+                            </button>
+                          )}
+                          {canReviseAw && (
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => handleArtworkAction('revise_artwork')}
+                              className="px-3 py-1.5 rounded-lg bg-[#FDAB3D] hover:bg-amber-500 text-white text-xs font-medium"
+                            >
+                              更新新版工艺单·重发工厂
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -853,7 +940,7 @@ export const OrderDetailDrawer: React.FC<Props> = ({
                 })()}
               </div>
 
-              {/* 1.5 财务独立收口确认卡片（财务端口优先展示；确保线下单据交接后由财务闭环） */}
+              {/* 1.5 财务独立收口确认卡片（跟单移交财务 → 财务亮待办 → 财务确认关闭或退回补件） */}
               {isFinance && (
                 <div className="bg-white rounded-xl p-4 border border-[#E6E9EF] space-y-3">
                   <div className="flex items-center justify-between gap-2">
@@ -861,43 +948,79 @@ export const OrderDetailDrawer: React.FC<Props> = ({
                       <CheckCircle2 className="w-4 h-4 text-[#EA5504]" />
                       财务收口核销（合同回签 / 出运交单）
                     </h3>
-                    <span className="text-[11px] text-slate-400">跟单线下移交单据 · 财务核对闭环</span>
-                  </div>
-                  <div className="text-[11px] bg-blue-50/70 border border-blue-200 text-blue-900 rounded-lg px-3 py-2">
-                    内控机制：合同回签与出运交单由跟单线下集齐后移交财务，统一由财务端口确认关闭，确保系统数据真实留痕、不被随意修改。
+                    <span className="text-[11px] text-slate-400">跟单移交 → 财务核收或退回补件</span>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                     {(['contract_sign', 'shipping_docs'] as const).map((sk) => {
                       const ms = order.milestones.find((m) => m.stage_key === sk)
                       if (!ms) return null
                       const isDone = ms.status === 'done'
+                      const isInReview = ms.status === 'in_review'
                       return (
                         <div
                           key={sk}
-                          className="rounded-xl border border-[#E6E9EF] bg-[#F9FAFC] p-3 flex items-center justify-between gap-2"
+                          className="rounded-xl border border-[#E6E9EF] bg-[#F9FAFC] p-3 space-y-2"
                         >
-                          <div>
-                            <div className="font-semibold text-slate-800">{ms.stage_name}</div>
-                            <div className="text-[11px] text-slate-500 mt-0.5">
-                              {isDone
-                                ? `已确认：${ms.actual_date || ''}（${ms.updated_by || '财务'}）`
-                                : `计划日：${ms.planned_date || '待定'} · ${ms.traffic_light.label}`}
+                          <div className="flex items-center justify-between gap-2">
+                            <div>
+                              <div className="font-semibold text-slate-800">{ms.stage_name}</div>
+                              <div className="text-[11px] text-slate-500 mt-0.5">
+                                {isDone
+                                  ? `已确认：${ms.actual_date || ''}（${ms.updated_by || '财务'}）`
+                                  : isInReview
+                                  ? `跟单已移交，待财务核收`
+                                  : ms.status === 'rejected'
+                                  ? `已退回跟单补件：${ms.last_reject_reason}`
+                                  : `待跟单移交（计划 ${ms.planned_date || '待定'}）`}
+                              </div>
                             </div>
+                            {isDone && (
+                              <span className="px-2.5 py-1 rounded-lg bg-[#00C875] text-white text-[11px] font-medium shrink-0">
+                                已闭环
+                              </span>
+                            )}
                           </div>
-                          {isDone ? (
-                            <span className="px-2.5 py-1 rounded-lg bg-[#00C875] text-white text-[11px] font-medium shrink-0">
-                              已闭环
-                            </span>
-                          ) : canEditFinanceStage ? (
-                            <button
-                              type="button"
-                              disabled={saving}
-                              onClick={() => handleConfirmFinanceMilestone(sk)}
-                              className="px-3 py-1.5 rounded-lg bg-[#EA5504] hover:bg-[#D14900] text-white text-[11px] font-medium shrink-0"
-                            >
-                              收到单据并关闭
-                            </button>
-                          ) : null}
+                          {isInReview && canEditFinanceStage && (
+                            <div className="flex gap-1.5 flex-wrap">
+                              <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() => handleFinanceMilestoneAction(sk, 'approve')}
+                                className="px-2.5 py-1 rounded-lg bg-[#00C875] hover:bg-emerald-600 text-white text-[11px] font-medium"
+                              >
+                                确认收单并关闭
+                              </button>
+                              <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() => {
+                                  setFinanceRejectStage(sk)
+                                  setFinanceRejectReason('')
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-[#E2445C] hover:bg-rose-600 text-white text-[11px] font-medium"
+                              >
+                                退回补件
+                              </button>
+                            </div>
+                          )}
+                          {financeRejectStage === sk && (
+                            <div className="flex gap-1.5 pt-1">
+                              <input
+                                value={financeRejectReason}
+                                onChange={(e) => setFinanceRejectReason(e.target.value)}
+                                placeholder="必填：缺公章/箱单错误..."
+                                className="flex-1 bg-white border border-red-300 rounded-lg px-2 py-1 text-[11px]"
+                              />
+                              <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() => handleFinanceMilestoneAction(sk, 'reject')}
+                                className="px-2.5 py-1 rounded-lg bg-[#E2445C] text-white text-[11px] font-medium"
+                              >
+                                确认退回
+                              </button>
+                            </div>
+                          )}
                         </div>
                       )
                     })}
@@ -1180,7 +1303,7 @@ export const OrderDetailDrawer: React.FC<Props> = ({
                             canConfirmArtworkSend ? (
                               <button
                                 disabled={saving}
-                                onClick={handleConfirmArtworkSent}
+                                onClick={() => handleArtworkAction('approve')}
                                 className="shrink-0 px-2.5 py-1 rounded-lg bg-[#EA5504] hover:bg-[#D14900] text-white font-medium"
                               >
                                 确认已发工厂并闭环
@@ -1190,6 +1313,10 @@ export const OrderDetailDrawer: React.FC<Props> = ({
                                 待跟单发送工厂闭环
                               </span>
                             )
+                          ) : a.alert_type === 'handoff_pending' || a.alert_type === 'milestone_rejected' ? (
+                            <span className="shrink-0 text-[11px] px-2.5 py-1 rounded-lg bg-amber-100/80 text-amber-800 border border-amber-200 font-medium">
+                              请点击对应节点按钮闭环
+                            </span>
                           ) : a.alert_type === 'etd_changed_review' ? (
                             (a.can_close ?? canConfirmArtworkSend) ? (
                               <div className="shrink-0 flex flex-col sm:flex-row items-end sm:items-center gap-1.5">
@@ -1280,116 +1407,187 @@ export const OrderDetailDrawer: React.FC<Props> = ({
                 )}
               </div>
 
-              {/* 4. 工厂付款台账（跟单维护，独立于归档与全局预警；品质端口隐藏） */}
-              {!isQa && (
-              <div className="bg-white rounded-xl p-4 border border-[#E6E9EF] space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-1.5">
-                    <Wallet className="w-4 h-4 text-[#EA5504]" />
-                    工厂付款台账（跟单维护）
-                  </h3>
-                  <div className="flex items-center gap-2 text-[11px]">
-                    <span className="text-slate-400">
-                      合同付款条款：<strong className="text-slate-700">{order.payment_term || '未填'}</strong>
-                    </span>
-                    <span
-                      className={`px-2 py-0.5 rounded-full font-medium ${
-                        order.factory_payment_light?.light === 'green'
-                          ? 'bg-emerald-100 text-emerald-700'
-                          : order.factory_payment_light?.light === 'red'
-                          ? 'bg-red-100 text-[#E2445C]'
-                          : order.factory_payment_light?.light === 'yellow'
-                          ? 'bg-amber-100 text-amber-800'
-                          : order.factory_payment_light?.light === 'idle'
-                          ? 'bg-blue-100 text-[#0073EA]'
-                          : 'bg-slate-100 text-slate-600'
-                      }`}
-                    >
-                      {order.factory_payment_light?.label || '待排期'}
-                    </span>
+              {/* 4. 工厂付款台账（带款提货 / 月结自动推算 / 定金+尾款 / 付完归档；品质端口隐藏） */}
+              {!isQa && (() => {
+                const monthlyPreview =
+                  fpType !== 'cod' && fpWhDate ? previewMonthlySchedule(fpWhDate, Number(fpCreditDays) || 30) : null
+                return (
+                <div className="bg-white rounded-xl p-4 border border-[#E6E9EF] space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-1.5">
+                      <Wallet className="w-4 h-4 text-[#EA5504]" />
+                      工厂付款台账（跟单维护）
+                    </h3>
+                    <div className="flex items-center gap-2 text-[11px]">
+                      <span className="text-slate-400">
+                        付款条款：<strong className="text-slate-700">{order.payment_term || '未填'}</strong>
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full font-medium ${
+                          order.factory_payment_light?.light === 'green'
+                            ? 'bg-emerald-100 text-emerald-700'
+                            : order.factory_payment_light?.light === 'red'
+                            ? 'bg-red-100 text-[#E2445C]'
+                            : order.factory_payment_light?.light === 'yellow'
+                            ? 'bg-amber-100 text-amber-800'
+                            : order.factory_payment_light?.light === 'idle'
+                            ? 'bg-blue-100 text-[#0073EA]'
+                            : 'bg-slate-100 text-slate-600'
+                        }`}
+                      >
+                        {order.factory_payment_light?.label || '待排期'}
+                      </span>
+                    </div>
                   </div>
-                </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                  <div>
-                    <label className="text-slate-500 block mb-1">付款状态</label>
-                    <select
-                      value={fpStatus}
-                      disabled={!canEditFactoryPayment}
-                      onChange={(e) => {
-                        const v = e.target.value as 'unscheduled' | 'planned' | 'paid'
-                        setFpStatus(v)
-                        if (v === 'paid' && !fpPaidDate) {
-                          setFpPaidDate(new Date().toISOString().slice(0, 10))
-                        }
-                      }}
-                      className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 bg-white disabled:bg-slate-50"
-                    >
-                      <option value="unscheduled">待排期</option>
-                      <option value="planned">计划付款</option>
-                      <option value="paid">已付款</option>
-                    </select>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                    <div>
+                      <label className="text-slate-500 block mb-1">付款分类</label>
+                      <select
+                        value={fpType}
+                        disabled={!canEditFactoryPayment}
+                        onChange={(e) => setFpType(e.target.value as any)}
+                        className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 bg-white disabled:bg-slate-50"
+                      >
+                        <option value="cod">带款提货（提前申请）</option>
+                        <option value="monthly">月结排款</option>
+                        <option value="deposit_balance">定金 + 尾款</option>
+                      </select>
+                    </div>
+                    {fpType !== 'cod' ? (
+                      <>
+                        <div>
+                          <label className="text-slate-500 block mb-1">进仓日期（自动算排款日）</label>
+                          <input
+                            type="date"
+                            value={fpWhDate}
+                            disabled={!canEditFactoryPayment}
+                            onChange={(e) => {
+                              const v = e.target.value
+                              setFpWhDate(v)
+                              const calc = previewMonthlySchedule(v, Number(fpCreditDays) || 30)
+                              if (calc) {
+                                setFpPlanned(calc.plannedDate)
+                                if (fpStatus === 'unscheduled') setFpStatus('planned')
+                              }
+                            }}
+                            className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 bg-white disabled:bg-slate-50"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-slate-500 block mb-1">月结账期（天）</label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={fpCreditDays}
+                            disabled={!canEditFactoryPayment}
+                            onChange={(e) => {
+                              const v = e.target.value
+                              setFpCreditDays(v)
+                              const calc = previewMonthlySchedule(fpWhDate, Number(v) || 30)
+                              if (calc) setFpPlanned(calc.plannedDate)
+                            }}
+                            className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 bg-white disabled:bg-slate-50"
+                          />
+                        </div>
+                      </>
+                    ) : (
+                      <div className="sm:col-span-2 flex items-end">
+                        <div className="w-full text-[11px] bg-amber-50/70 border border-amber-200 text-amber-900 rounded-lg px-2.5 py-1.5">
+                          带款提货需在出货前提前申请打款；填写下方预计付款日即可上付款日历看板。
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <div>
-                    <label className="text-slate-500 block mb-1">
-                      计划付款日期{fpStatus === 'planned' && <span className="text-[#E2445C] ml-0.5">*</span>}
+
+                  {fpType === 'deposit_balance' && (
+                    <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={fpDepositPaid}
+                        disabled={!canEditFactoryPayment}
+                        onChange={(e) => setFpDepositPaid(e.target.checked)}
+                        className="rounded text-[#EA5504] focus:ring-[#EA5504]"
+                      />
+                      <span>定金已付{order.factory_deposit_date ? `（${order.factory_deposit_date}）` : ''}</span>
                     </label>
-                    <input
-                      type="date"
-                      value={fpPlanned}
-                      disabled={!canEditFactoryPayment || fpStatus === 'unscheduled'}
-                      onChange={(e) => setFpPlanned(e.target.value)}
-                      className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 bg-white disabled:bg-slate-50"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-slate-500 block mb-1">实际付款日期</label>
-                    <input
-                      type="date"
-                      value={fpPaidDate}
-                      disabled={!canEditFactoryPayment || fpStatus !== 'paid'}
-                      onChange={(e) => setFpPaidDate(e.target.value)}
-                      className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 bg-white disabled:bg-slate-50"
-                    />
-                  </div>
-                </div>
+                  )}
 
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <input
-                    type="text"
-                    value={fpNote}
-                    disabled={!canEditFactoryPayment}
-                    onChange={(e) => setFpNote(e.target.value)}
-                    placeholder="付款备注（水单号、分批定金/尾款说明等）..."
-                    className="flex-1 min-w-[200px] border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 bg-white disabled:bg-slate-50"
-                  />
-                  {canEditFactoryPayment ? (
-                    <div className="flex items-center gap-2 shrink-0">
-                      {fpStatus !== 'paid' && (
+                  {monthlyPreview && (
+                    <div className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5 font-medium">
+                      自动推算：{monthlyPreview.explanation}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                    <div>
+                      <label className="text-slate-500 block mb-1">预计付款日期（可手调）</label>
+                      <input
+                        type="date"
+                        value={fpPlanned}
+                        disabled={!canEditFactoryPayment || fpStatus === 'paid'}
+                        onChange={(e) => {
+                          setFpPlanned(e.target.value)
+                          if (e.target.value && fpStatus === 'unscheduled') setFpStatus('planned')
+                        }}
+                        className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 bg-white disabled:bg-slate-50"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-slate-500 block mb-1">实际付款日期（点按钮自动记录）</label>
+                      <div className="w-full border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 bg-slate-50 text-slate-600 font-mono">
+                        {order.factory_payment_date || '待确认已付款'}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <input
+                      type="text"
+                      value={fpNote}
+                      disabled={!canEditFactoryPayment}
+                      onChange={(e) => setFpNote(e.target.value)}
+                      placeholder="付款备注（水单号、分批定金/尾款说明等）..."
+                      className="flex-1 min-w-[200px] border border-[#E6E9EF] rounded-lg px-2.5 py-1.5 bg-white disabled:bg-slate-50"
+                    />
+                    {canEditFactoryPayment ? (
+                      <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                        {order.factory_payment_status === 'paid' && !order.factory_payment_archived && (
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => handleSaveFactoryPayment({ forcePaid: true, archiveAfter: true })}
+                            className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 text-white font-medium"
+                          >
+                            归档此笔付款
+                          </button>
+                        )}
+                        {fpStatus !== 'paid' && (
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => handleSaveFactoryPayment({ forcePaid: true })}
+                            className="px-3 py-1.5 rounded-lg bg-[#00C875] hover:bg-emerald-600 text-white font-medium"
+                          >
+                            确认已付款
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={saving}
-                          onClick={() => handleSaveFactoryPayment(true)}
-                          className="px-3 py-1.5 rounded-lg bg-[#00C875] hover:bg-emerald-600 text-white font-medium"
+                          onClick={() => handleSaveFactoryPayment()}
+                          className="px-3.5 py-1.5 rounded-lg bg-[#EA5504] hover:bg-[#D14900] text-white font-medium"
                         >
-                          标记已付款
+                          保存排期
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        disabled={saving}
-                        onClick={() => handleSaveFactoryPayment(false)}
-                        className="px-3.5 py-1.5 rounded-lg bg-[#EA5504] hover:bg-[#D14900] text-white font-medium"
-                      >
-                        保存付款记录
-                      </button>
-                    </div>
-                  ) : (
-                    <span className="text-[11px] text-slate-400">跟单/供管经理维护，当前只读</span>
-                  )}
+                      </div>
+                    ) : (
+                      <span className="text-[11px] text-slate-400">跟单/供管经理维护，当前只读</span>
+                    )}
+                  </div>
                 </div>
-              </div>
-              )}
+                )
+              })()}
 
               {/* 5. 规格与技术要求 */}
               {order.spec_text && (
@@ -1401,18 +1599,52 @@ export const OrderDetailDrawer: React.FC<Props> = ({
                 </div>
               )}
 
-              {/* 5. 订单全生命周期时间线（变更留痕 + 未来企微/AI动态汇聚处） */}
+              {/* 5. 订单全生命周期时间线（双处留痕：汇总所有节点与字段变更，支持快筛退回与改期） */}
               <div className="bg-white rounded-xl p-4 border border-[#E6E9EF]">
-                <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-1.5 mb-3">
-                  <Clock className="w-4 h-4 text-[#EA5504]" />
-                  订单执行时间线与变更留痕
-                </h3>
+                <div className="flex items-center justify-between gap-2 mb-3">
+                  <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-1.5">
+                    <Clock className="w-4 h-4 text-[#EA5504]" />
+                    订单执行时间线与全量变更留痕
+                  </h3>
+                  <div className="flex gap-1 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setLogFilter('all')}
+                      className={`px-2 py-0.5 rounded-md font-medium ${
+                        logFilter === 'all' ? 'bg-[#EA5504] text-white' : 'bg-[#F6F7FB] text-slate-600'
+                      }`}
+                    >
+                      全部
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLogFilter('key')}
+                      className={`px-2 py-0.5 rounded-md font-medium ${
+                        logFilter === 'key' ? 'bg-[#E2445C] text-white' : 'bg-[#F6F7FB] text-slate-600'
+                      }`}
+                    >
+                      仅退回/改期
+                    </button>
+                  </div>
+                </div>
                 <div className="space-y-3 border-l-2 border-[#E6E9EF] ml-2 pl-4">
-                  {(order.audit_logs || []).map((log) => (
+                  {(order.audit_logs || [])
+                    .filter((log) =>
+                      logFilter === 'all'
+                        ? true
+                        : log.action.includes('退回') ||
+                          log.action.includes('重开') ||
+                          log.action.includes('新版') ||
+                          log.field_name === '外销 ETD' ||
+                          log.new_value.includes('计划日:')
+                    )
+                    .map((log) => (
                     <div key={log.id} className="relative text-xs">
                       <span
                         className={`w-2.5 h-2.5 rounded-full absolute -left-[21px] top-1 ring-4 ring-white ${
-                          log.source === 'mcp_agent'
+                          log.action.includes('退回')
+                            ? 'bg-[#E2445C]'
+                            : log.source === 'mcp_agent'
                             ? 'bg-[#EA5504]'
                             : log.source === 'pdf_import'
                             ? 'bg-[#0073EA]'
