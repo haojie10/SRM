@@ -44,6 +44,8 @@ type NavTab =
   | 'mcp'
 
 const DEPARTMENTS = ['ALL', '71司', '73司', '76司', '79司', '80司']
+const BRAND_LOGO = (import.meta as any).env?.VITE_BRAND_LOGO || '/brand/srm-logo.svg'
+const BRAND_NAME = (import.meta as any).env?.VITE_BRAND_NAME || 'OrderSRM'
 
 export default function App() {
   const [user, setUser] = useState<UserInfo | null>(null)
@@ -145,7 +147,7 @@ export default function App() {
   }
 
   if (authChecking) {
-    return <div className="min-h-screen flex items-center justify-center text-sm text-slate-400">正在加载 OrderSRM...</div>
+    return <div className="min-h-screen flex items-center justify-center text-sm text-slate-400">正在加载 {BRAND_NAME}...</div>
   }
 
   if (!user) {
@@ -183,8 +185,8 @@ export default function App() {
       <aside className="hidden md:flex md:w-56 bg-white border-r border-[#E6E9EF] flex-col shrink-0 sticky top-0 h-screen">
         <div className="h-16 px-5 flex items-center border-b border-[#E6E9EF]">
           <img
-            src="/brand/srm-logo.svg"
-            alt="OrderSRM"
+            src={BRAND_LOGO}
+            alt={BRAND_NAME}
             className="h-7 object-contain"
           />
         </div>
@@ -249,7 +251,7 @@ export default function App() {
               >
                 {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
               </button>
-              <img src="/brand/srm-logo.svg" alt="OrderSRM" className="h-6 object-contain" />
+              <img src={BRAND_LOGO} alt={BRAND_NAME} className="h-6 object-contain" />
             </div>
 
             {/* 全局多维搜索栏 */}

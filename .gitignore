@@ -18,6 +18,7 @@ frontend/tsconfig.tsbuildinfo
 !backend/.env.example
 backend/roster.local.json
 deploy/nginx-host.local.conf
+deploy/backup-native.sh
 frontend/public/brand/logo.local.*
 
 # Local runtime DB & uploads

@@ -136,8 +136,8 @@ def get_current_user(
 
     if credentials and credentials.credentials:
         token_str = credentials.credentials
-        # 也允许在 Bearer 里直接传个人 MCP Token（srm_ 开头）
-        if token_str.startswith("srm_"):
+        # 也允许在 Bearer 里直接传个人 MCP Token（无 JWT 点号结构）
+        if "." not in token_str:
             user = db.query(User).filter(User.api_token == token_str, User.is_active == True).first()
             if not user:
                 raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="无效的个人 API/MCP Token")

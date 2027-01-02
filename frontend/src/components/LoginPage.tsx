@@ -7,6 +7,9 @@ interface Props {
   onSuccess: (user: UserInfo) => void
 }
 
+const BRAND_LOGO = (import.meta as any).env?.VITE_BRAND_LOGO || '/brand/srm-logo.svg'
+const BRAND_NAME = (import.meta as any).env?.VITE_BRAND_NAME || 'OrderSRM'
+
 export const LoginPage: React.FC<Props> = ({ onSuccess }) => {
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
@@ -33,8 +36,8 @@ export const LoginPage: React.FC<Props> = ({ onSuccess }) => {
       <div className="w-full max-w-md bg-white rounded-2xl border border-[#E6E9EF] shadow-sm p-8">
         <div className="flex flex-col items-center mb-7">
           <img
-            src="/brand/srm-logo.svg"
-            alt="OrderSRM"
+            src={BRAND_LOGO}
+            alt={BRAND_NAME}
             className="h-9 object-contain mb-3"
           />
           <p className="text-sm font-medium text-slate-600">
